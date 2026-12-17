@@ -15,6 +15,7 @@
 #include "seahorn/Expr/Smt/EZ3.hh"
 #include "seahorn/Expr/Smt/MarshalBitwuzla.hh"
 #include "seahorn/Expr/Smt/Z3SolverImpl.hh"
+#include "seahorn/BitblastFiles.hh"
 #include "seahorn/PathBmcMuc.hh"
 #include "seahorn/SolverBmc.hh"
 #include "seahorn/Support/SeaDebug.h"
@@ -22,6 +23,7 @@
 #include "bitwuzla/cpp/parser.h"
 #include "boost/lexical_cast.hpp"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <chrono>
@@ -6950,6 +6952,494 @@ TEST_CASE("bitwuzla.to_smt_lib size") {
     CHECK(z3Reads(text) == answerName(r));
     CHECK(bitwuzlaReads(text) == answerName(r));
   }
+}
+
+
+// -- plan 3.5: Bitwuzla's bit-blasted formula in files
+
+/// A path in $TMPDIR for a test file named \p name (not created)
+static std::string tmpPath(const std::string &name) {
+  const char *dir = std::getenv("TMPDIR");
+  return std::string(dir ? dir : "/tmp") + "/units_bitwuzla_" + name;
+}
+
+/// Writes \p text to tmpPath(\p name); its path
+static std::string tmpFile(const std::string &name, const std::string &text) {
+  std::string path = tmpPath(name);
+  std::ofstream out(path, std::ios::binary);
+  out << text;
+  return path;
+}
+
+/// Z3's answer on DIMACS file \p path, which it must read
+static SolverResult dimacsAnswer(const std::string &path) {
+  std::string err;
+  SolverResult r = bitblast::z3CheckDimacs(path, 60000, err);
+  CHECK_MESSAGE(err.empty(), err);
+  return r;
+}
+
+TEST_CASE("bitwuzla.AIGER read back as clauses") {
+  // -- plan 3.5, criterion C1: aigerToDimacs() on AIGER files made by hand;
+  // -- each CNF must have the AIG's satisfiability for Z3
+  auto aig = [](const std::string &name, const std::string &text,
+                std::string &why) {
+    std::string cnf = tmpPath(name + ".cnf");
+    llvm::sys::fs::remove(cnf);
+    uint64_t ands = 0, outs = 0;
+    why = bitblast::aigerToDimacs(tmpFile(name, text), cnf, ands, outs);
+    return cnf;
+  };
+  std::string why;
+  struct Case {
+    const char *name, *text;
+    SolverResult r;
+  };
+  for (const Case &c : std::vector<Case>{
+           // -- a & b
+           {"and.aag", "aag 3 2 0 1 1\n2\n4\n6\n6 2 4\n", SolverResult::SAT},
+           // -- x and !x
+           {"contra.aag", "aag 1 1 0 2 0\n2\n2\n3\n", SolverResult::UNSAT},
+           // -- the constants true and false
+           {"true.aag", "aag 0 0 0 1 0\n1\n", SolverResult::SAT},
+           {"false.aag", "aag 0 0 0 1 0\n0\n", SolverResult::UNSAT},
+           // -- a & !a through a gate: unsat
+           {"gate.aag", "aag 2 1 0 1 1\n2\n4\n4 2 3\n", SolverResult::UNSAT},
+           // -- binary: gate 6 = 4 & 2 (deltas 2 and 2)
+           {"and.aig", "aig 3 2 0 1 1\n6\n\x02\x02", SolverResult::SAT},
+           // -- binary: the gate and its negation
+           {"contra.aig", "aig 3 2 0 2 1\n6\n7\n\x02\x02",
+            SolverResult::UNSAT},
+           // -- AIGER 1.9 header, with zero properties
+           {"v19.aag", "aag 3 2 0 1 1 0 0 0 0\n2\n4\n6\n6 2 4\n",
+            SolverResult::SAT}}) {
+    std::string cnf = aig(c.name, c.text, why);
+    CHECK_MESSAGE(why == "", c.name << ": " << why);
+    if (why.empty())
+      CHECK_MESSAGE(dimacsAnswer(cnf) == c.r, c.name);
+  }
+  // -- refused, and no CNF written
+  struct Bad {
+    const char *name, *text, *why;
+  };
+  for (const Bad &b : std::vector<Bad>{
+           {"latch.aag", "aag 1 0 1 0 0\n2 3\n", "latches"},
+           {"undef.aag", "aag 3 1 0 1 1\n2\n6\n6 2 4\n", "undefined"},
+           {"twice.aag", "aag 2 1 0 1 1\n2\n4\n2 4 4\n", "bad AND gate"},
+           {"short.aig", "aig 3 2 0 1 1\n6\n\x02", "truncated"},
+           {"m.aig", "aig 4 2 0 1 1\n6\n\x02\x02", "M != I + A"},
+           {"prop.aag", "aag 1 1 0 0 0 1\n2\n2\n", "properties"},
+           {"junk.aag", "hello\n", "not an AIGER header"},
+           {"nogates.aag", "aag 3 2 0 1 1\n2\n4\n6\n", "missing AND"}}) {
+    std::string cnf = aig(b.name, b.text, why);
+    CHECK_MESSAGE(why.find(b.why) != std::string::npos,
+                  b.name << ": " << why);
+    CHECK_FALSE(llvm::sys::fs::exists(cnf));
+  }
+}
+
+TEST_CASE("bitwuzla.bit-blasted files") {
+  // -- plan 3.5, criterion C1: SolverBmcEngine::writeBitblasted() and the
+  // -- adapter's write_bitblasted(), on formulas made by hand
+  Env env;
+  using BB = SolverBmcEngine::Bitblasted;
+  using AF = SolverBmcEngine::AigerFile;
+  const SolverKind bw = SolverKind::BITWUZLA;
+  const SolverResult SAT = SolverResult::SAT, UNSAT = SolverResult::UNSAT;
+  Expr x = env.bvc("bbx", 8), y = env.bvc("bby", 8);
+  auto lt = [&](Expr a, long v) { return mk<BULT>(a, env.num(v, 8)); };
+  auto gt = [&](Expr a, long v) { return mk<BUGT>(a, env.num(v, 8)); };
+  // -- x * y = 35 with 1 < x, y < 16: sat (5 * 7); = 13: 13 is prime and
+  // -- 15 * 15 < 256 does not wrap: unsat
+  ExprVector sat{mk<EQ>(mk<BMUL>(x, y), env.num(35, 8)), gt(x, 1), gt(y, 1),
+                 lt(x, 16), lt(y, 16)};
+  ExprVector unsat = sat;
+  unsat[0] = mk<EQ>(mk<BMUL>(x, y), env.num(13, 8));
+
+  SUBCASE("sat and unsat bit-vector formulas: the whole formula") {
+    for (auto [side, want] :
+         {std::make_pair(&sat, SAT), std::make_pair(&unsat, UNSAT)}) {
+      BB bb;
+      SolverBmcEngine::writeBitblasted(*side, bw, want, AF::None, 0, bb);
+      CHECK(bb.cnf_why == "");
+      CHECK(bb.aig_why == "");
+      CHECK(bb.exact);
+      CHECK(bb.answer == want);
+      REQUIRE_FALSE(bb.cnf_file.empty());
+      CHECK(bb.vars > 0);
+      CHECK(bb.clauses > 0);
+      CHECK(dimacsAnswer(bb.cnf_file) == want);
+      CHECK(bb.aig_file.empty());
+    }
+  }
+
+  SUBCASE("decided while preprocessing: no file") {
+    BB bb;
+    SolverBmcEngine::writeBitblasted(
+        {mk<EQ>(x, mk<BADD>(x, env.num(1, 8)))}, bw, UNSAT, AF::Binary, 0,
+        bb);
+    CHECK(bb.cnf_why ==
+          "Bitwuzla decided the formula without bit-blasting it (while "
+          "preprocessing, or by local search)");
+    CHECK(bb.aig_why == bb.cnf_why);
+    CHECK(bb.cnf_file.empty());
+    CHECK(bb.aig_file.empty());
+  }
+
+  SUBCASE("an answer that differs from the main one: an error, no file") {
+    BB bb;
+    std::string err = stderrOf([&] {
+      SolverBmcEngine::writeBitblasted(unsat, bw, SAT, AF::None, 0, bb);
+    });
+    CHECK(err.find("answered unsat after sat: one of the two answers is "
+                   "wrong") != std::string::npos);
+    CHECK(bb.cnf_why == "its check answered unsat, not sat");
+    CHECK(bb.cnf_file.empty());
+  }
+
+  SUBCASE("main answer unknown: the writing check decides") {
+    BB bb;
+    SolverBmcEngine::writeBitblasted(unsat, bw, SolverResult::UNKNOWN,
+                                     AF::None, 0, bb);
+    CHECK(bb.cnf_why == "");
+    CHECK(bb.answer == UNSAT);
+    CHECK(dimacsAnswer(bb.cnf_file) == UNSAT);
+  }
+
+  SUBCASE("a time limit: kept if exact, refused with arrays") {
+    // -- 64-bit factoring of the prime 2^63 - 25 with both factors below
+    // -- 2^32 (no wrap): unsat, which CDCL cannot show in 300 ms (a product
+    // -- of two primes 12 apart was found in time); bit-blasting it is quick
+    Expr a = env.bvc("bba", 64), b = env.bvc("bbb", 64);
+    Expr N = bv::bvnum(expr::mpz_class("9223372036854775783"), 64, env.efac);
+    Expr two32 = bv::bvnum(expr::mpz_class("4294967296"), 64, env.efac);
+    Expr one = bv::bvnum(expr::mpz_class(1ul), 64, env.efac);
+    ExprVector hard{mk<EQ>(mk<BMUL>(a, b), N), mk<BUGT>(a, one),
+                    mk<BUGT>(b, one), mk<BULT>(a, two32), mk<BULT>(b, two32)};
+    {
+      BB bb;
+      SolverBmcEngine::writeBitblasted(hard, bw, SolverResult::UNKNOWN,
+                                       AF::None, 300, bb);
+      CHECK(bb.answer == SolverResult::UNKNOWN);
+      CHECK(bb.exact);
+      CHECK(bb.cnf_why == "");
+      CHECK_FALSE(bb.cnf_file.empty());
+      CHECK(bb.vars > 1000);
+    }
+    // -- the same through an array: a (store m i a)[i]
+    Expr m = env.arrc("bbm", 64, 64), i = env.bvc("bbi", 64);
+    ExprVector arr = hard;
+    arr[0] = mk<EQ>(
+        mk<BMUL>(op::array::select(op::array::store(m, i, a), i), b), N);
+    {
+      BB bb;
+      SolverBmcEngine::writeBitblasted(arr, bw, SolverResult::UNKNOWN,
+                                       AF::None, 300, bb);
+      CHECK(bb.answer == SolverResult::UNKNOWN);
+      CHECK_FALSE(bb.exact);
+      CHECK_FALSE(bb.cnf_why.empty());
+      CHECK(bb.cnf_file.empty());
+    }
+  }
+
+  SUBCASE("arrays: a decided check keeps its last abstraction") {
+    Expr m = env.arrc("bbm8", 8, 8), m2 = env.arrc("bbm8b", 8, 8);
+    Expr i = env.bvc("bbi8", 8), j = env.bvc("bbj8", 8);
+    // -- m2 = m[i := x]; m2[j] = x + 1 with i = j: unsat; without i = j: sat
+    ExprVector base{mk<EQ>(m2, op::array::store(m, i, x)),
+                    mk<EQ>(op::array::select(m2, j),
+                           mk<BADD>(x, env.num(1, 8)))};
+    ExprVector withEq = base;
+    withEq.push_back(mk<EQ>(i, j));
+    for (auto [side, want] :
+         {std::make_pair(&base, SAT), std::make_pair(&withEq, UNSAT)}) {
+      BB bb;
+      SolverBmcEngine::writeBitblasted(*side, bw, want, AF::None, 0, bb);
+      CHECK_FALSE(bb.exact);
+      if (bb.cnf_why.empty())
+        CHECK(dimacsAnswer(bb.cnf_file) == want);
+      else // -- preprocessing may decide it
+        CHECK(bb.cnf_why.find("without bit-blasting") != std::string::npos);
+    }
+  }
+
+  SUBCASE("another solver: refused, no directory") {
+    BB bb;
+    SolverBmcEngine::writeBitblasted(sat, SolverKind::Z3, SAT, AF::Ascii, 0,
+                                     bb);
+    CHECK(bb.cnf_why == "only Bitwuzla bit-blasts (--horn-bmc-solver=smt-bw)");
+    CHECK(bb.aig_why == bb.cnf_why);
+    CHECK(bb.dir.empty());
+  }
+
+  SUBCASE("keep() moves the files; the temporary directory goes") {
+    std::string dir, target = tmpPath("kept.cnf");
+    llvm::sys::fs::remove(target);
+    {
+      BB bb;
+      SolverBmcEngine::writeBitblasted(sat, bw, SAT, AF::None, 0, bb);
+      dir = bb.dir;
+      REQUIRE_FALSE(dir.empty());
+      CHECK(llvm::sys::fs::exists(dir + "/bitblast.cnf"));
+      CHECK(bb.keep(target, "") == "");
+      CHECK(bb.cnf_file == target);
+      CHECK_FALSE(llvm::sys::fs::exists(dir + "/bitblast.cnf"));
+      // -- into a directory that does not exist: why, and the file stays
+      BB bb2;
+      SolverBmcEngine::writeBitblasted(sat, bw, SAT, AF::None, 0, bb2);
+      CHECK(bb2.keep(tmpPath("no-such-dir/x.cnf"), "")
+                .rfind("cannot write ", 0) == 0);
+    }
+    CHECK_FALSE(llvm::sys::fs::exists(dir));
+    REQUIRE(llvm::sys::fs::exists(target));
+    CHECK(dimacsAnswer(target) == SAT);
+    llvm::sys::fs::remove(target);
+  }
+
+  SUBCASE("AIGER, in both formats") {
+    for (AF f : {AF::Ascii, AF::Binary}) {
+      BB bb;
+      SolverBmcEngine::writeBitblasted(unsat, bw, UNSAT, f, 0, bb);
+      CHECK(bb.cnf_why == "");
+      if (bb.aig_why.empty()) {
+        // -- a Bitwuzla built with AIGER (units_bitwuzla-aiger)
+        MESSAGE("AIGER: supported");
+        REQUIRE_FALSE(bb.aig_file.empty());
+        std::string cnf = tmpPath("aig-read.cnf");
+        uint64_t ands = 0, outs = 0;
+        CHECK(bitblast::aigerToDimacs(bb.aig_file, cnf, ands, outs) == "");
+        CHECK(ands > 0);
+        CHECK(outs == unsat.size());
+        CHECK(dimacsAnswer(cnf) == UNSAT);
+      } else {
+        MESSAGE("AIGER: not supported");
+        CHECK(bb.aig_why == "this Bitwuzla was built without AIGER support "
+                            "(meson option aiger)");
+        CHECK(bb.aig_file.empty());
+      }
+    }
+  }
+
+  SUBCASE("the adapter") {
+    std::string f = tmpPath("adapter.cnf");
+    // -- only before anything is added
+    bitwuzla_solver_impl s;
+    CHECK(s.add(sat[0]));
+    CHECK_FALSE(s.write_bitblasted(f, ""));
+    bitwuzla_solver_impl t;
+    t.push();
+    CHECK_FALSE(t.write_bitblasted(f, ""));
+    // -- what only_bitvectors() sees
+    auto only = [&](Expr e) {
+      bitwuzla_solver_impl u;
+      u.add(e);
+      return u.only_bitvectors();
+    };
+    CHECK(only(sat[0]));
+    CHECK(only(mk<EQ>(env.boolc("bbp"), mk<BULT>(x, y))));
+    Expr m = env.arrc("bbma", 8, 8);
+    CHECK_FALSE(only(mk<EQ>(op::array::select(m, x), y)));
+    CHECK_FALSE(
+        only(mk<EQ>(bind::fapp(env.lam("bbv", 8, env.bvar(0, 8)), {x}), y)));
+    CHECK_FALSE(only(mk<FORALL>(env.bdecl("bbq", 8),
+                                mk<BULE>(env.bvar(0, 8), env.num(255, 8)))));
+    // -- local search alone does not bit-blast: no file
+    llvm::sys::fs::remove(f);
+    bitwuzla_solver_impl p({"bv-solver=prop"});
+    CHECK(p.write_bitblasted(f, ""));
+    for (Expr e : sat)
+      p.add(e);
+    SolverResult r = p.check();
+    CHECK(r != UNSAT);
+    CHECK_FALSE(llvm::sys::fs::exists(f));
+    // -- (plan 3.5 review) after write_bitblasted(): a push, a pop or an
+    // -- assumption check is an error, every later check is unknown, and
+    // -- only_bitvectors() says nothing is known
+    for (int what = 0; what < 3; ++what) {
+      bitwuzla_solver_impl w;
+      CHECK(w.write_bitblasted(f, ""));
+      for (Expr e : sat)
+        CHECK(w.add(e));
+      CHECK(w.only_bitvectors());
+      ExprVector as{sat[1]};
+      std::string err = stderrOf([&] {
+        if (what == 0)
+          w.push();
+        else if (what == 1)
+          w.pop();
+        else
+          CHECK(w.check_with_assumptions(lits(as)) == SolverResult::UNKNOWN);
+      });
+      INFO(what << ": " << err);
+      CHECK(err.find("after write_bitblasted()") != std::string::npos);
+      CHECK(w.check() == SolverResult::UNKNOWN);
+      CHECK_FALSE(w.only_bitvectors());
+    }
+    // -- without write_bitblasted(), as before
+    bitwuzla_solver_impl q;
+    for (Expr e : sat)
+      q.add(e);
+    q.push();
+    q.pop();
+    CHECK(q.check() == SAT);
+  }
+
+  SUBCASE("a file cut short is refused (plan 3.5 review)") {
+    // -- dimacsComplete on files made by hand
+    using bitblast::dimacsComplete;
+    CHECK(dimacsComplete(tmpFile("ok.cnf", "c x\np cnf 3 2\n1 -2 0\n3 0\n"),
+                         3, 2) == "");
+    CHECK(dimacsComplete(tmpFile("empty.cnf", "p cnf 0 0\n"), 0, 0) == "");
+    CHECK(dimacsComplete(tmpFile("few.cnf", "p cnf 3 2\n1 -2 0\n"), 3, 2) ==
+          "1 clauses, the header says 2");
+    CHECK(dimacsComplete(tmpFile("open.cnf", "p cnf 3 2\n1 -2 0\n3"), 3, 2) ==
+          "the last clause is not ended");
+    CHECK(dimacsComplete(tmpFile("var.cnf", "p cnf 3 1\n1 -4 0\n"), 3, 1) ==
+          "variable 4 above the header's 3");
+    CHECK(dimacsComplete(tmpFile("junk.cnf", "p cnf 3 1\n1 x 0\n"), 3, 1) ==
+          "not a literal: x");
+    CHECK(dimacsComplete(tmpFile("nohead.cnf", "1 2 0\n"), 2, 1) == "no header");
+    // -- (survivors of the 3.5 bug run) the other readers on files made by
+    // -- hand: dimacsHeader skips comment lines; z3CheckDimacs reports a
+    // -- file it cannot read; aigerToDimacs wants "aag" or "aig" first
+    uint64_t hv = 0, hc = 0;
+    CHECK(bitblast::dimacsHeader(
+        tmpFile("comment.cnf", "c Bitwuzla\nc more\np cnf 3 2\n1 -2 0\n3 0\n"),
+        hv, hc));
+    CHECK(hv == 3);
+    CHECK(hc == 2);
+    std::string zerr;
+    CHECK(bitblast::z3CheckDimacs(tmpPath("no-such-file.cnf"), 1000, zerr) ==
+          SolverResult::UNKNOWN);
+    CHECK(zerr.rfind("z3 cannot read ", 0) == 0);
+    uint64_t ands = 0, outs = 0;
+    CHECK(bitblast::aigerToDimacs(tmpFile("magic.aag", "agg 1 1 0 1 0\n2\n2\n"),
+                                  tmpPath("magic.cnf"), ands, outs) != "");
+    CHECK(bitblast::aigerToDimacs(tmpFile("good.aag", "aag 1 1 0 1 0\n2\n2\n"),
+                                  tmpPath("good.cnf"), ands, outs) == "");
+    // -- a write that fails part way, as on a full disk: a child process
+    // -- limited to 4 KB per file (SIGXFSZ ignored, so writes just fail)
+    int fds[2];
+    REQUIRE(pipe(fds) == 0);
+    pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+      ::close(fds[0]);
+      ::signal(SIGXFSZ, SIG_IGN);
+      struct rlimit lim = {4096, 4096};
+      setrlimit(RLIMIT_FSIZE, &lim);
+      BB bb;
+      SolverBmcEngine::writeBitblasted(sat, bw, SAT, AF::None, 0, bb);
+      std::string why = bb.cnf_why + "|" + bb.cnf_file;
+      ssize_t w = ::write(fds[1], why.data(), why.size());
+      (void)w;
+      ::_exit(0);
+    }
+    ::close(fds[1]);
+    std::string got;
+    char buf[512];
+    ssize_t k;
+    while ((k = ::read(fds[0], buf, sizeof buf)) > 0)
+      got.append(buf, k);
+    ::close(fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    INFO(got);
+    CHECK(WIFEXITED(status));
+    CHECK(got.rfind("Bitwuzla's CNF is incomplete (", 0) == 0);
+    CHECK(got.substr(got.size() - 1) == "|"); // -- no file kept
+    // -- unlimited, the same formula keeps its CNF
+    BB full;
+    SolverBmcEngine::writeBitblasted(sat, bw, SAT, AF::None, 0, full);
+    CHECK(full.cnf_why == "");
+    CHECK(bitblast::dimacsComplete(full.cnf_file, full.vars, full.clauses) ==
+          "");
+  }
+
+  SUBCASE("an assertion Bitwuzla cannot encode: refused") {
+    Expr i = bind::intConst(mkTerm<std::string>("bbint", env.efac));
+    ExprVector side = sat;
+    side.push_back(mk<EQ>(mk<BV2INT>(x), i));
+    BB bb;
+    stderrOf([&] {
+      SolverBmcEngine::writeBitblasted(side, bw, SolverResult::UNKNOWN,
+                                       AF::Binary, 0, bb);
+    });
+    CHECK(bb.cnf_why == "an assertion could not be encoded for Bitwuzla");
+    CHECK(bb.aig_why == bb.cnf_why);
+    CHECK(bb.cnf_file.empty());
+  }
+}
+
+TEST_CASE("bitwuzla.random bit-blasted files agree with z3") {
+  // -- plan 3.5, criterion C2: for random formulas, each CNF kept has the
+  // -- formula's answer for Z3; refusals only for the listed reasons
+  Env env;
+  EZ3 z3(env.efac);
+  RandomFormulas gen(env, envOr("BITWUZLA_FUZZ_SEED", 1) + 35);
+  const unsigned n = envOr("BITWUZLA_FUZZ_N", 300);
+  unsigned not_encoded = 0, exact = 0, decided = 0, bad = 0, undecided = 0,
+           plain = 0, plain_kept = 0;
+  std::map<std::string, unsigned> reasons;
+  const std::vector<std::string> allowed{
+      "Bitwuzla decided the formula without bit-blasting it",
+      "Bitwuzla stopped before bit-blasting the formula",
+      "the formula has arrays, functions or quantifiers"};
+  for (unsigned i = 0; i < n; ++i) {
+    Expr f = gen.formula();
+    try {
+      env.m.encode_term(f);
+    } catch (UnsupportedExpr &) {
+      ++not_encoded;
+      continue;
+    }
+    bool binder = anySubterm(f, [](Expr x) {
+      return isOpX<LAMBDA>(x) || isOpX<FORALL>(x) || isOpX<EXISTS>(x);
+    });
+    plain += !binder;
+    bitwuzla_solver_impl main(10000);
+    main.add(f);
+    SolverResult r = main.check();
+    SolverBmcEngine::Bitblasted bb;
+    SolverBmcEngine::writeBitblasted({f}, SolverKind::BITWUZLA, r,
+                                     SolverBmcEngine::AigerFile::None, 10000,
+                                     bb);
+    if (!bb.cnf_why.empty()) {
+      bool ok = false;
+      for (const std::string &a : allowed)
+        ok |= bb.cnf_why.rfind(a, 0) == 0;
+      CHECK_MESSAGE(ok, "reason: " << bb.cnf_why);
+      ++reasons[bb.cnf_why.substr(0, 48)];
+      continue;
+    }
+    (bb.exact ? exact : decided)++;
+    plain_kept += !binder;
+    SolverResult d = dimacsAnswer(bb.cnf_file);
+    // -- the formula's answer: Z3's for Booleans and bit-vectors only, and
+    // -- without a binder (Z3 is not reliable on lambda equalities);
+    // -- otherwise Bitwuzla's, which wrote it
+    SolverResult want = bb.answer;
+    if (!binder) {
+      SolverResult z = z3Check(z3, {f});
+      if (z != SolverResult::UNKNOWN)
+        want = z;
+    }
+    if (d == SolverResult::UNKNOWN || want == SolverResult::UNKNOWN)
+      ++undecided;
+    else if (d != want) {
+      ++bad;
+      MESSAGE("CNF answers differently from the formula:\n  " << *f);
+    }
+  }
+  std::string why;
+  for (auto &[k, v] : reasons)
+    why += "\n  " + std::to_string(v) + " " + k;
+  MESSAGE(n << " formulas: " << exact << " exact CNFs, " << decided
+            << " of a decided check, " << bad << " bad, " << undecided
+            << " undecided; " << not_encoded << " not encoded; " << plain_kept
+            << " of " << plain << " without a binder kept; refusals:" << why);
+  CHECK(bad == 0);
+  CHECK(plain_kept * 4 >= plain);
 }
 
 #endif

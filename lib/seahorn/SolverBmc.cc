@@ -9,7 +9,10 @@
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DebugLoc.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Signals.h"
 
+#include "seahorn/BitblastFiles.hh"
 #include "seahorn/Bmc.hh"
 #include "seahorn/CallUtils.hh"
 #include "seahorn/Expr/ExprLlvm.hh"
@@ -20,6 +23,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
@@ -451,6 +455,183 @@ void SolverBmcEngine::reset() {
   m_edges.clear();
   m_blockEnds.clear();
   m_itpIncrements.clear();
+}
+
+// -- plan 3.5: the files come from a fresh Bitwuzla instance, so the main
+// -- solver, its options and its model stay as they are; it writes them
+// -- before its SAT solver runs (bv_bitblast_solver.cpp:188-198). With
+// -- abstraction off, a formula of Booleans and bit-vectors is bit-blasted
+// -- whole in the first round, so its CNF is equisatisfiable with it even
+// -- if the check then runs out of time (the use: racing other SAT
+// -- solvers). Arrays, functions and quantifiers add lemmas round after
+// -- round and the file is rewritten each round: only the last round's, of
+// -- a check that decided, has the formula's answer. The files are written
+// -- to a temporary directory and moved into place only when kept, so a
+// -- refusal never leaves a file or overwrites one
+SolverBmcEngine::Bitblasted::~Bitblasted() {
+  if (!dir.empty())
+    llvm::sys::fs::remove_directories(dir);
+  for (const std::string &f : m_on_signal)
+    llvm::sys::DontRemoveFileOnSignal(f);
+}
+
+std::string SolverBmcEngine::Bitblasted::tmp(const std::string &name) {
+  std::string f = dir + "/" + name;
+  // -- (plan 3.5 review: a run killed during the second check, as sea --cpu
+  // -- does, left the files; the directory itself may stay, empty)
+  llvm::sys::RemoveFileOnSignal(f);
+  m_on_signal.push_back(f);
+  return f;
+}
+
+/// Moves file \p from to \p to; "" or why not
+static std::string moveFile(const std::string &from, const std::string &to) {
+  if (!llvm::sys::fs::rename(from, to))
+    return "";
+  // -- across file systems: copy next to the target, then rename, so that a
+  // -- copy that fails part way leaves the target as it was (plan 3.5 review)
+  llvm::SmallString<128> part;
+  int fd = -1;
+  if (std::error_code ec =
+          llvm::sys::fs::createUniqueFile(to + "-%%%%%%.part", fd, part))
+    return "cannot write " + to + ": " + ec.message();
+  ::close(fd);
+  std::string partName(part);
+  llvm::sys::RemoveFileOnSignal(partName);
+  std::error_code ec = llvm::sys::fs::copy_file(from, partName);
+  if (!ec)
+    ec = llvm::sys::fs::rename(partName, to);
+  if (ec)
+    llvm::sys::fs::remove(partName);
+  llvm::sys::DontRemoveFileOnSignal(partName);
+  if (ec)
+    return "cannot write " + to + ": " + ec.message();
+  llvm::sys::fs::remove(from);
+  return "";
+}
+
+std::string SolverBmcEngine::Bitblasted::keep(const std::string &cnf,
+                                              const std::string &aiger) {
+  std::string why;
+  if (!cnf.empty() && !cnf_file.empty()) {
+    why = moveFile(cnf_file, cnf);
+    if (why.empty())
+      cnf_file = cnf;
+  }
+  if (!aiger.empty() && !aig_file.empty()) {
+    std::string w = moveFile(aig_file, aiger);
+    if (w.empty())
+      aig_file = aiger;
+    else if (why.empty())
+      why = w;
+  }
+  return why;
+}
+
+void SolverBmcEngine::writeBitblasted(const ExprVector &side, SolverKind kind,
+                                      SolverResult answer, AigerFile aiger,
+                                      unsigned limit_ms, Bitblasted &out) {
+  auto refuse = [&](const std::string &why) {
+    out.cnf_why = why;
+    if (aiger != AigerFile::None)
+      out.aig_why = why;
+    out.cnf_file.clear();
+    out.aig_file.clear();
+  };
+#ifdef WITH_BITWUZLA
+  if (kind != SolverKind::BITWUZLA) {
+    refuse("only Bitwuzla bit-blasts (--horn-bmc-solver=smt-bw)");
+    return;
+  }
+  llvm::SmallString<128> dir;
+  if (std::error_code ec =
+          llvm::sys::fs::createUniqueDirectory("sea-bitblast", dir)) {
+    refuse("cannot make a temporary directory: " + ec.message());
+    return;
+  }
+  out.dir = std::string(dir);
+  // -- Z3 reads DIMACS by the extension .cnf; the aiger library writes
+  // -- ASCII for .aag and binary otherwise
+  std::string cnf = out.tmp("bitblast.cnf");
+  std::string aig = aiger == AigerFile::None  ? ""
+                    : aiger == AigerFile::Ascii ? out.tmp("bitblast.aag")
+                                                : out.tmp("bitblast.aig");
+  solver::bitwuzla_solver_impl w;
+  if (!w.write_bitblasted(cnf, aig)) {
+    refuse("the solver would not write files");
+    return;
+  }
+  w.set_timeout(limit_ms);
+  bool encoded = true;
+  for (Expr e : side)
+    encoded &= w.add(e);
+  if (!encoded) {
+    // -- (the check would answer unknown without bit-blasting anything)
+    refuse("an assertion could not be encoded for Bitwuzla");
+    return;
+  }
+  out.answer = w.check();
+  out.exact = w.only_bitvectors();
+  auto decided = [](SolverResult r) {
+    return r == SolverResult::SAT || r == SolverResult::UNSAT;
+  };
+  if (!llvm::sys::fs::exists(cnf)) {
+    refuse(decided(out.answer)
+               ? "Bitwuzla decided the formula without bit-blasting it "
+                 "(while preprocessing, or by local search)"
+               : std::string("Bitwuzla stopped before bit-blasting the "
+                             "formula (its check answered ") +
+                     answerName(out.answer) + ")");
+    return;
+  }
+  if (decided(out.answer) && decided(answer) && out.answer != answer) {
+    ERR << "the check that wrote the bit-blasted formula answered "
+        << answerName(out.answer) << " after " << answerName(answer)
+        << ": one of the two answers is wrong";
+    refuse(std::string("its check answered ") + answerName(out.answer) +
+           ", not " + answerName(answer));
+    return;
+  }
+  if (!out.exact && !decided(out.answer)) {
+    refuse(std::string("the formula has arrays, functions or quantifiers, "
+                       "so the file is only the last abstraction Bitwuzla "
+                       "solved, and its check answered ") +
+           answerName(out.answer));
+    return;
+  }
+  if (!bitblast::dimacsHeader(cnf, out.vars, out.clauses)) {
+    refuse("Bitwuzla's CNF has no header");
+    return;
+  }
+  // -- Bitwuzla does not check its writes: a file cut short (a full disk)
+  // -- keeps its whole header (plan 3.5 review)
+  std::string cut = bitblast::dimacsComplete(cnf, out.vars, out.clauses);
+  if (!cut.empty()) {
+    refuse("Bitwuzla's CNF is incomplete (" + cut + ")");
+    return;
+  }
+  out.cnf_file = cnf;
+  if (aiger != AigerFile::None) {
+    if (!llvm::sys::fs::exists(aig)) {
+      out.aig_why =
+          "this Bitwuzla was built without AIGER support (meson option aiger)";
+    } else {
+      // -- read back for the same reason
+      uint64_t ands = 0, outputs = 0;
+      std::string why = bitblast::aigerToDimacs(aig, out.tmp("readback.cnf"),
+                                                ands, outputs);
+      if (why.empty())
+        out.aig_file = aig;
+      else
+        out.aig_why = "Bitwuzla's AIGER file cannot be read back (" + why + ")";
+    }
+  }
+#else
+  (void)side;
+  (void)answer;
+  (void)limit_ms;
+  refuse("only Bitwuzla bit-blasts (--horn-bmc-solver=smt-bw)");
+#endif
 }
 
 /// output current path condition in SMT-LIB2 format

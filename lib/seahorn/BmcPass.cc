@@ -14,6 +14,7 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -28,6 +29,7 @@
 #include "seahorn/Analysis/CanFail.hh"
 #include "seahorn/Analysis/ControlDependenceAnalysis.hh"
 #include "seahorn/Analysis/GateAnalysis.hh"
+#include "seahorn/BitblastFiles.hh"
 #include "seahorn/Bmc.hh"
 #include "seahorn/BvOpSem.hh"
 #include "seahorn/BvOpSem2.hh"
@@ -132,6 +134,40 @@ static llvm::cl::opt<unsigned> BmcItpTimeout(
                    "no interpolants; the answer stays. Bitwuzla does not look "
                    "at it while it interpolates. 0: no limit of its own"),
     llvm::cl::init(60u), llvm::cl::Hidden);
+
+// -- plan 3.5: Bitwuzla's bit-blasted formula (SolverBmcEngine::
+// -- writeBitblasted()), written by a second check after the answer
+static llvm::cl::opt<std::string> BwWriteCnf(
+    "horn-bw-write-cnf",
+    llvm::cl::desc("With --horn-bmc-solver=smt-bw: after the answer, a second "
+                   "Bitwuzla check (abstraction off) writes its bit-blasted "
+                   "formula to FILE as DIMACS CNF. Kept only if it has the "
+                   "formula's satisfiability: for Booleans and bit-vectors "
+                   "only, always (the whole formula, even if the check runs "
+                   "out of time); with arrays, functions or quantifiers, "
+                   "only if that check answered sat or unsat. Otherwise a "
+                   "warning says why, and no file is written"),
+    llvm::cl::value_desc("FILE"), llvm::cl::init(""));
+
+static llvm::cl::opt<std::string> BwWriteAiger(
+    "horn-bw-write-aiger",
+    llvm::cl::desc("As --horn-bw-write-cnf, as AIGER (one output per "
+                   "assertion, all to be true; ASCII if FILE ends in .aag, "
+                   "else binary; not .gz or .xz). Needs a Bitwuzla built "
+                   "with AIGER (meson option aiger)"),
+    llvm::cl::value_desc("FILE"), llvm::cl::init(""));
+
+static llvm::cl::opt<std::string> BwCheckBitblast(
+    "horn-bw-check-bitblast",
+    llvm::cl::desc("Testing: with --horn-bmc-solver=smt-bw, the bit-blasted "
+                   "formula is written (to temporary files, unless "
+                   "--horn-bw-write-cnf/-aiger name them) and Z3 checks it, "
+                   "appending two lines to FILE: 'CNF-OK V C exact|decided "
+                   "ANSWER T ms' when Z3's answer on the CNF is the "
+                   "formula's, else CNF-BAD or CNF-UNKNOWN, or 'NO-CNF T ms' "
+                   "and the reason; the same with AIG- for the AIGER file "
+                   "(read back as clauses)"),
+    llvm::cl::value_desc("FILE"), llvm::cl::init(""), llvm::cl::Hidden);
 
 namespace {
 using namespace llvm;
@@ -443,6 +479,7 @@ public:
 
     if (!m_solve) {
       LOG("bmc", errs() << "Stopping before solving\n";);
+      warnNotSolved();
       Stats::stop("BMC");
       return;
     }
@@ -501,6 +538,14 @@ public:
       WARN << "no interpolants: the z3 engine gives none (use "
               "--horn-bmc-solver=smt-bw)";
     });
+    // -- plan 3.5: nor a bit-blasted formula
+    if (!BwWriteCnf.empty() || !BwWriteAiger.empty() ||
+        !BwCheckBitblast.empty()) {
+      outs().flush();
+      WARN << "no bit-blasted formula: only Bitwuzla bit-blasts "
+              "(--horn-bmc-solver=smt-bw)";
+      logNoBitblast("only Bitwuzla bit-blasts (--horn-bmc-solver=smt-bw)");
+    }
 
     LOG("cex", {
       if (res) {
@@ -660,6 +705,196 @@ public:
       log << "ITP-" << v << "\n";
   }
 
+  /// The formula's answer to check a bit-blasted file against: the main
+  /// answer if it is sat or unsat, else Z3's on the side condition (60 s)
+  static SolverResult expectedAnswer(SolverBmcEngine &bmc, SolverResult res) {
+    if (res == SolverResult::SAT || res == SolverResult::UNSAT)
+      return res;
+    solver::z3_solver_impl z3(bmc.efac());
+    z3.set_timeout(60000);
+    for (Expr e : bmc.getFormula())
+      z3.add(e);
+    return z3.check();
+  }
+
+  static const char *answerText(SolverResult r) {
+    return r == SolverResult::SAT     ? "sat"
+           : r == SolverResult::UNSAT ? "unsat"
+                                      : "unknown";
+  }
+
+  /// Plan 3.5 review: \p a and \p b, both given, name the same file
+  static bool sameFile(const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty())
+      return false;
+    llvm::SmallString<256> x(a), y(b);
+    llvm::sys::fs::make_absolute(x);
+    llvm::sys::fs::make_absolute(y);
+    llvm::sys::path::remove_dots(x, true);
+    llvm::sys::path::remove_dots(y, true);
+    if (x == y)
+      return true;
+    bool eq = false;
+    return !llvm::sys::fs::equivalent(a, b, eq) && eq;
+  }
+
+  /// Plan 3.5 review: the check file gets its two lines when no bit-blasted
+  /// formula is written at all (the z3 engine, path BMC), as for smt-bw
+  static void logNoBitblast(const std::string &why) {
+    if (BwCheckBitblast.empty())
+      return;
+    std::error_code ec;
+    llvm::raw_fd_ostream log(BwCheckBitblast, ec,
+                             llvm::sys::fs::OF_Append | llvm::sys::fs::OF_Text);
+    if (ec) {
+      ERR << "cannot open " << BwCheckBitblast << ": " << ec.message();
+      return;
+    }
+    log << "NO-CNF 0 ms " << why << "\n";
+    log << "NO-AIG 0 ms " << why << "\n";
+  }
+
+  /// The bit-blast options were given, but SeaHorn stops before solving
+  static void warnNotSolved() {
+    if (!BwWriteCnf.empty() || !BwWriteAiger.empty() ||
+        !BwCheckBitblast.empty())
+      WARN << "no bit-blasted formula: SeaHorn stops before solving";
+  }
+
+  /// Plan 3.5, --horn-bw-check-bitblast: Z3's verdict on DIMACS file
+  /// \p cnf against \p expected: "OK", "BAD" or "UNKNOWN", and \p detail
+  static std::string checkDimacs(const std::string &cnf, SolverResult expected,
+                                 std::string &detail) {
+    std::string err;
+    SolverResult r = bitblast::z3CheckDimacs(cnf, 60000, err);
+    if (!err.empty()) {
+      detail = err;
+      return "BAD";
+    }
+    detail = std::string("z3 says ") + answerText(r) + ", the formula is " +
+             answerText(expected);
+    if (r == SolverResult::UNKNOWN || expected == SolverResult::UNKNOWN)
+      return "UNKNOWN";
+    return r == expected ? "OK" : "BAD";
+  }
+
+  /// --horn-bw-write-cnf, --horn-bw-write-aiger and --horn-bw-check-bitblast
+  /// after the generic engine's answer (plan 3.5): a second check writes the
+  /// bit-blasted formula; it is checked, if asked for, and kept, or a
+  /// warning says why not
+  void writeBitblasted(SolverBmcEngine &bmc, SolverResult res) {
+    outs().flush();
+    errs().flush();
+    if (sameFile(BwCheckBitblast, BwWriteCnf) ||
+        sameFile(BwCheckBitblast, BwWriteAiger)) {
+      ERR << "--horn-bw-check-bitblast names the file of --horn-bw-write-cnf "
+             "or --horn-bw-write-aiger: no bit-blasted formula written";
+      return;
+    }
+    std::string cnfRefused;
+    if (StringRef(BwWriteCnf).ends_with(".gz") ||
+        StringRef(BwWriteCnf).ends_with(".xz"))
+      // -- Bitwuzla writes plain DIMACS whatever the name
+      cnfRefused = "compressed CNF (.gz, .xz) is not supported: Bitwuzla "
+                   "writes plain DIMACS";
+    std::string aigName = BwWriteAiger;
+    bool wantAig = !aigName.empty() || !BwCheckBitblast.empty();
+    std::string aigRefused;
+    if (sameFile(aigName, BwWriteCnf)) {
+      aigRefused = "--horn-bw-write-aiger names the CNF's file";
+      wantAig = false;
+    } else if (StringRef(aigName).ends_with(".gz") ||
+               StringRef(aigName).ends_with(".xz")) {
+      // -- the aiger library compresses through a shell command made from
+      // -- the name (aiger.c:1860-1877)
+      aigRefused = "compressed AIGER (.gz, .xz) is not supported: name it "
+                   ".aag or .aig";
+      wantAig = false;
+    }
+    using AF = SolverBmcEngine::AigerFile;
+    AF format = !wantAig                                  ? AF::None
+                : StringRef(aigName).ends_with(".aag") ? AF::Ascii
+                                                          : AF::Binary;
+    auto started = std::chrono::steady_clock::now();
+    SolverBmcEngine::Bitblasted bb;
+    bmc.writeBitblasted(format, bb);
+    if (!aigRefused.empty())
+      bb.aig_why = aigRefused;
+    if (!cnfRefused.empty()) {
+      bb.cnf_why = cnfRefused;
+      bb.cnf_file.clear();
+    }
+    long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - started)
+                  .count();
+    std::string kind = bb.exact ? "exact" : "decided";
+    if (!BwCheckBitblast.empty()) {
+      std::error_code ec;
+      llvm::raw_fd_ostream log(BwCheckBitblast, ec,
+                               llvm::sys::fs::OF_Append |
+                                   llvm::sys::fs::OF_Text);
+      if (ec) {
+        ERR << "cannot open " << BwCheckBitblast << ": " << ec.message();
+      } else {
+        SolverResult expected = SolverResult::UNKNOWN;
+        if (bb.cnf_why.empty() || bb.aig_why.empty())
+          expected = expectedAnswer(bmc, res);
+        if (!bb.cnf_why.empty()) {
+          log << "NO-CNF " << ms << " ms " << bb.cnf_why << "\n";
+        } else {
+          std::string detail;
+          std::string v = checkDimacs(bb.cnf_file, expected, detail);
+          log << "CNF-" << v << " " << bb.vars << " " << bb.clauses << " "
+              << kind << " " << answerText(expected) << " " << ms << " ms";
+          if (v != "OK")
+            log << ": " << detail;
+          log << "\n";
+        }
+        if (!bb.aig_why.empty()) {
+          log << "NO-AIG " << ms << " ms " << bb.aig_why << "\n";
+        } else if (!bb.aig_file.empty()) {
+          uint64_t ands = 0, outputs = 0;
+          std::string cnf = bb.tmp("aig.cnf");
+          std::string why =
+              bitblast::aigerToDimacs(bb.aig_file, cnf, ands, outputs);
+          std::string detail = "cannot read it: " + why;
+          std::string v =
+              why.empty() ? checkDimacs(cnf, expected, detail) : "BAD";
+          log << "AIG-" << v << " " << ands << " " << outputs << " " << kind
+              << " " << answerText(expected) << " " << ms << " ms";
+          if (v != "OK")
+            log << ": " << detail;
+          log << "\n";
+        }
+      }
+    }
+    std::string why = bb.keep(BwWriteCnf, BwWriteAiger);
+    if (!why.empty())
+      ERR << why;
+    auto what = [&]() {
+      return bb.exact ? std::string("the whole formula")
+                      : std::string("the last abstraction Bitwuzla solved, "
+                                    "which answered ") +
+                            answerText(bb.answer);
+    };
+    if (!BwWriteCnf.empty()) {
+      if (bb.cnf_why.empty() && bb.cnf_file == BwWriteCnf)
+        errs() << "bit-blasted: CNF in " << BwWriteCnf << ", " << bb.vars
+               << " variables, " << bb.clauses << " clauses (" << what()
+               << ")\n";
+      else if (!bb.cnf_why.empty())
+        WARN << "no CNF: " << bb.cnf_why;
+    }
+    if (!BwWriteAiger.empty()) {
+      if (bb.aig_why.empty() && bb.aig_file == BwWriteAiger)
+        errs() << "bit-blasted: AIGER in " << BwWriteAiger << " (" << what()
+               << ")\n";
+      else if (!bb.aig_why.empty())
+        WARN << "no AIGER file: " << bb.aig_why;
+    }
+    errs().flush();
+  }
+
   void runSolverBmcEngine(SolverBmcEngine &bmc, Function &F) {
 
     Stats::resume("BMC");
@@ -673,6 +908,7 @@ public:
 
     if (!m_solve) {
       LOG("bmc", errs() << "Stopping before solving\n";);
+      warnNotSolved();
       Stats::stop("BMC");
       return;
     }
@@ -700,7 +936,6 @@ public:
     LOG("bmc_core", if (res == SolverResult::UNSAT) printSolverCore(bmc));
     // -- and one with interpolants on (plan 3.4)
     LOG("bmc_itp", if (res == SolverResult::UNSAT) printInterpolants(bmc));
-
     LOG("cex", {
       if (res == SolverResult::SAT) {
         errs() << "Analyzed Function:\n" << F << "\n";
@@ -727,10 +962,22 @@ public:
         }
       }
     });
+
+    // -- and one that writes the bit-blasted formula (plan 3.5), after the
+    // -- counterexample: it can take longer than the main check (it rewrites
+    // -- the files every round)
+    if (!BwWriteCnf.empty() || !BwWriteAiger.empty() ||
+        !BwCheckBitblast.empty())
+      writeBitblasted(bmc, res);
   }
 
   void runPathBmcEngine(PathBmcEngine &bmc, Function &F) {
     Stats::resume("BMC");
+    if (!BwWriteCnf.empty() || !BwWriteAiger.empty() ||
+        !BwCheckBitblast.empty()) {
+      WARN << "no bit-blasted formula: path BMC does not write one";
+      logNoBitblast("path BMC does not write one");
+    }
 
     if (!m_solve) {
       LOG("bmc", errs() << "Stopping before solving\n";);

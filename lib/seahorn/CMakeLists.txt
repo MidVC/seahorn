@@ -32,6 +32,7 @@ add_llvm_library (seahorn.LIB DISABLE_LLVM_LINK_LLVM_DYLIB
   PathBmcUtil.cc
   Bmc.cc
   SolverBmc.cc
+  BitblastFiles.cc
   BmcPass.cc
   SeaMlirExport.cc
   BvOpSem.cc

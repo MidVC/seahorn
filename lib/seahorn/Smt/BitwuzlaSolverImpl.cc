@@ -683,6 +683,8 @@ bitwuzla_solver_impl::check_with_assumptions(const expr_const_it_range &lits) {
   m_assumptions.clear();
   m_assumed_narrow_array_eq = false;
   m_assumed_quantified = false;
+  if (refuseAfterWriting("a check with assumptions"))
+    return SolverResult::UNKNOWN;
   std::vector<bitwuzla::Term> terms;
   try {
     ExprSet given;
@@ -799,6 +801,58 @@ void bitwuzla_solver_impl::assertionCore(ExprVector &out) {
       out.push_back(m_assertions[i]);
 }
 
+// -- plan 3.5: Bitwuzla writes the files from its bit-blasting solver, at
+// -- the start of each round (bv_bitblast_solver.cpp:188-198); the outputs
+// -- of its AIG printer are every assertion it was given, never popped
+// -- (aig_printer.cpp:24-28), hence only before anything is added. The
+// -- abstraction module (on by default for widths of 33 bits and more,
+// -- option.cpp:355-364) would leave wide *, / and % to later rounds
+bool bitwuzla_solver_impl::write_bitblasted(const std::string &cnf,
+                                            const std::string &aiger) {
+  if (!m_terms.empty() || !m_scopes.empty())
+    return false;
+  changed();
+  m_options.set(Option::WRITE_CNF, cnf);
+  m_options.set(Option::WRITE_AIGER, aiger);
+  m_options.set(Option::ABSTRACTION, uint64_t{0});
+  m_writes_files = true;
+  LOG("bw.opts", llvm::errs() << "Bitwuzla options: "
+                              << optionsInUse(m_options, m_set) << "\n");
+  m_bzla.reset();
+  m_bzla = newInstance();
+  return true;
+}
+
+bool bitwuzla_solver_impl::only_bitvectors() const {
+  // -- (after a refused push, pop or assumption, nothing is known)
+  if (!m_lost.empty())
+    return false;
+  std::vector<bitwuzla::Term> todo(m_terms.begin(), m_terms.end());
+  std::unordered_set<uint64_t> seen;
+  while (!todo.empty()) {
+    bitwuzla::Term t = todo.back();
+    todo.pop_back();
+    if (!seen.insert(t.id()).second)
+      continue;
+    const bitwuzla::Sort &srt = t.sort();
+    if (!srt.is_bool() && !srt.is_bv())
+      return false;
+    switch (t.kind()) {
+    case bitwuzla::Kind::APPLY:
+    case bitwuzla::Kind::LAMBDA:
+    case bitwuzla::Kind::FORALL:
+    case bitwuzla::Kind::EXISTS:
+    case bitwuzla::Kind::VARIABLE:
+      return false;
+    default:
+      break;
+    }
+    for (const bitwuzla::Term &c : t.children())
+      todo.push_back(c);
+  }
+  return true;
+}
+
 bool bitwuzla_solver_impl::enable_interpolants() {
   changed();
   if (!m_interpolants) {
@@ -892,8 +946,23 @@ bitwuzla_solver_impl::interpolants(const std::vector<ExprVector> &parts,
   return "";
 }
 
+/// Plan 3.5 review: after write_bitblasted(), a pop or an assumption leaves
+/// the files with outputs the next check does not have (the AIG printer's
+/// outputs are never popped), so these make every later check unknown
+bool bitwuzla_solver_impl::refuseAfterWriting(const char *what) {
+  if (!m_writes_files)
+    return false;
+  ERR << "Bitwuzla adapter: " << what
+      << " after write_bitblasted(); checks answer unknown";
+  if (m_lost.empty())
+    m_lost = std::string(what) + " after write_bitblasted()";
+  return true;
+}
+
 void bitwuzla_solver_impl::push() {
   changed();
+  if (refuseAfterWriting("push"))
+    return;
   try {
     m_bzla->push(1);
   } catch (std::exception &ex) {
@@ -908,6 +977,8 @@ void bitwuzla_solver_impl::push() {
 
 void bitwuzla_solver_impl::pop() {
   changed();
+  if (refuseAfterWriting("pop"))
+    return;
   if (m_scopes.empty()) {
     ERR << "Bitwuzla adapter: pop without a push; checks answer unknown "
            "until reset";

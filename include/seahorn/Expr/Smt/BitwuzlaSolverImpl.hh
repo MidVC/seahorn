@@ -57,6 +57,11 @@ namespace solver {
 /// before it, so Bitwuzla never gets an empty increment. Bitwuzla does not
 /// look at the deadline while it interpolates.
 ///
+/// write_bitblasted() (plan 3.5), before anything is added, makes every
+/// later check write Bitwuzla's bit-blasted formula to files, with
+/// Bitwuzla's abstraction module off. only_bitvectors() says whether that
+/// file holds the whole formula.
+///
 /// to_smt_lib() prints the assertions as they were added (see
 /// BitwuzlaSmtLib.hh), never Bitwuzla's preprocessed formula. With an
 /// assertion it could not encode, it prints only a comment saying so.
@@ -131,6 +136,33 @@ public:
   /// Turns on interpolants until reset() (see above). Ends the life of
   /// models and cores. Returns true.
   bool enable_interpolants() override;
+  /// Plan 3.5: every later check writes Bitwuzla's bit-blasted formula, as
+  /// DIMACS CNF to \p cnf and as AIGER to \p aiger (empty: not written;
+  /// ASCII if the name ends in .aag, else binary), until the solver is
+  /// destroyed. Bitwuzla writes them at the start of each bit-blasting
+  /// round, before its SAT solver runs, with every assertion of the round
+  /// (and lemmas) as true; a formula decided while preprocessing, or by
+  /// local search, writes nothing, and a Bitwuzla built without AIGER writes
+  /// no AIGER file. Turns the abstraction module off, so a formula of
+  /// Booleans and bit-vectors is bit-blasted whole in the first round. Only
+  /// before anything is added, as the options must be set before Bitwuzla
+  /// is made: returns false (nothing changed) after an add() or push().
+  /// After it, push(), pop() and check_with_assumptions() are errors that
+  /// make every later check unknown (the files would keep popped outputs).
+  bool write_bitblasted(const std::string &cnf, const std::string &aiger);
+  /// Plan 3.5: true if every assertion is made of Booleans and bit-vectors
+  /// only: no term of array or function sort, no binder, no application.
+  /// Then, with write_bitblasted(), the first round's file holds the whole
+  /// formula; otherwise each round adds lemmas.
+  bool only_bitvectors() const;
+
+private:
+  /// write_bitblasted() was called: push(), pop() and assumptions are then
+  /// refused (refuseAfterWriting)
+  bool m_writes_files = false;
+  bool refuseAfterWriting(const char *what);
+
+public:
   /// The interpolants of the last check; see above and Solver.hh
   std::string interpolants(const std::vector<expr::ExprVector> &parts,
                            expr::ExprVector &out) override;

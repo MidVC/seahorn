@@ -177,6 +177,59 @@ public:
   /// print in 5 s)
   static void printBounded(llvm::raw_ostream &os, Expr e, size_t cap,
                            std::unordered_map<ENode *, size_t> &size);
+
+  /// Plan 3.5: Bitwuzla's bit-blasted formula, in files that writeBitblasted()
+  /// leaves in a temporary directory, removed with this object
+  struct Bitblasted {
+    /// why there is no CNF, or no AIGER file ("" if there is one; for the
+    /// AIGER file, also when none was asked for)
+    std::string cnf_why, aig_why;
+    /// the files, in the temporary directory until keep(); "" if none
+    std::string cnf_file, aig_file;
+    /// the CNF's header
+    uint64_t vars = 0, clauses = 0;
+    /// the side condition is Booleans and bit-vectors only, so the CNF
+    /// holds all of it (otherwise, the last abstraction Bitwuzla solved)
+    bool exact = false;
+    /// the answer of the check that wrote the files
+    SolverResult answer = SolverResult::UNKNOWN;
+    /// Moves the files there are to \p cnf and \p aiger (an empty name:
+    /// that file is not kept). Returns "" or why one could not be moved.
+    std::string keep(const std::string &cnf, const std::string &aiger);
+    Bitblasted() = default;
+    Bitblasted(const Bitblasted &) = delete;
+    Bitblasted &operator=(const Bitblasted &) = delete;
+    ~Bitblasted();
+    /// the temporary directory ("" if none was made)
+    std::string dir;
+    /// \p name in the temporary directory, registered to be removed if
+    /// SeaHorn is killed (llvm::sys::RemoveFileOnSignal) until destruction
+    std::string tmp(const std::string &name);
+
+  private:
+    std::vector<std::string> m_on_signal;
+  };
+  enum class AigerFile { None, Ascii, Binary };
+  /// Plan 3.5: a fresh solver of kind \p kind (Bitwuzla only, with its
+  /// --horn-bw-opt options, abstraction off, and
+  /// bitwuzla_solver_impl::write_bitblasted()) checks \p side under
+  /// \p limit_ms (0: none), and writes its bit-blasted formula to \p out's
+  /// temporary directory: a CNF, and an AIGER file unless \p aiger is None.
+  /// \p answer is the main check's. A file stays only if it has the
+  /// formula's satisfiability: if the side condition is Booleans and
+  /// bit-vectors only (the whole formula, even if that check ran out of
+  /// time), or else if that check answered sat or unsat (the last
+  /// abstraction it solved). A sat or unsat answer that differs from a
+  /// sat or unsat \p answer is an error, and no file stays.
+  static void writeBitblasted(const ExprVector &side, SolverKind kind,
+                              SolverResult answer, AigerFile aiger,
+                              unsigned limit_ms, Bitblasted &out);
+  /// The same for this engine's side condition, after solve(), under
+  /// setTimeout()'s limit
+  void writeBitblasted(AigerFile aiger, Bitblasted &out) {
+    writeBitblasted(m_side, m_solver_kind, m_result, aiger, m_timeout_ms,
+                    out);
+  }
   /// limits each check of the solver to \p ms milliseconds (0: none);
   /// false if the solver cannot (see Solver::set_timeout)
   bool setTimeout(unsigned ms) {
