@@ -18,7 +18,10 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
+#include <unordered_map>
+#include <vector>
 
 #include "seahorn/Analysis/CanFail.hh"
 #include "seahorn/Analysis/ControlDependenceAnalysis.hh"
@@ -84,6 +87,27 @@ static llvm::cl::opt<unsigned> BmcSolverTimeout(
                    "(--horn-bmc-solver=smt-*); a check that runs out answers "
                    "unknown. 0: no limit"),
     llvm::cl::init(0u), llvm::cl::Hidden);
+
+static llvm::cl::opt<std::string> BmcCheckCore(
+    "horn-bmc-check-core",
+    llvm::cl::desc("Testing: with --log=bmc_core and --horn-bmc-solver=smt-*, "
+                   "Z3 checks each unsat core alone and a line is appended "
+                   "to FILE: CORE-UNSAT, CORE-SAT or CORE-UNKNOWN, then 'K "
+                   "of N T ms' (constraints of the core, distinct ones of the "
+                   "formula; the "
+                   "time to get the core); or 'NO-CORE T ms' and the "
+                   "reason"),
+    llvm::cl::value_desc("FILE"), llvm::cl::init(""), llvm::cl::Hidden);
+
+static llvm::cl::opt<unsigned> BmcCoreTimeout(
+    "horn-bmc-core-timeout",
+    llvm::cl::desc("Time limit (sec) for each check that gives an unsat core "
+                   "with --log=bmc_core and --horn-bmc-solver=smt-* (the "
+                   "check with cores on, and the check of the core alone); "
+                   "with --horn-bmc-solver-timeout, the smaller limit applies. "
+                   "A check that runs out gives no core; the answer stays. "
+                   "0: no limit of its own"),
+    llvm::cl::init(60u), llvm::cl::Hidden);
 
 namespace {
 using namespace llvm;
@@ -440,12 +464,11 @@ public:
         // producing bmc core is expensive. Enable only if specifically
         // requested
         if (!res) {
+          // -- (the answer first: the core can take long, plan 3.3)
+          outs().flush();
           ExprVector core;
           bmc.unsatCore(core);
-          errs() << "CORE BEGIN\n";
-          for (auto c : core)
-            errs() << *c << "\n";
-          errs() << "CORE END\n";
+          printCore(core);
         });
 
     LOG("cex", {
@@ -475,6 +498,105 @@ public:
         }
       }
     });
+  }
+
+  /// The most nodes a core constraint may have, counted as a tree, to be
+  /// printed: Expr's printer writes shared subterms out each time, so a
+  /// constraint with much sharing (e.g. a symbolic memset) prints in time
+  /// and memory exponential in its DAG (opsem's
+  /// memset.symbolic.unaligned.unsat.ll took over 3 GB in 5 s).
+  static constexpr size_t MaxCorePrintNodes = 100000;
+
+  /// Whether e has at most cap nodes as a tree. Counts each DAG node once
+  /// (sizes saturate at cap + 1) and without recursion, so it takes time in
+  /// the DAG's size and no stack for deep chains.
+  static bool printsWithin(Expr e, size_t cap,
+                           std::unordered_map<ENode *, size_t> &size) {
+    std::vector<std::pair<ENode *, bool>> todo{{e.get(), false}};
+    while (!todo.empty()) {
+      auto [n, ready] = todo.back();
+      todo.pop_back();
+      if (size.count(n))
+        continue;
+      if (!ready) {
+        todo.push_back({n, true});
+        for (auto it = n->args_begin(), end = n->args_end(); it != end; ++it)
+          if (!size.count(*it))
+            todo.push_back({*it, false});
+        continue;
+      }
+      size_t s = 1;
+      for (auto it = n->args_begin(), end = n->args_end(); it != end; ++it)
+        s = std::min(cap + 1, s + size.at(*it));
+      size[n] = s;
+    }
+    return size.at(e.get()) <= cap;
+  }
+
+  /// Prints a core for --log=bmc_core, one constraint per line between
+  /// CORE BEGIN and CORE END (both engines). A constraint too large to print
+  /// as a tree gets a "(not printed: ...)" line in its place (plan 3.3).
+  static void printCore(const ExprVector &core) {
+    std::unordered_map<ENode *, size_t> size;
+    errs() << "CORE BEGIN\n";
+    for (auto c : core) {
+      if (printsWithin(c, MaxCorePrintNodes, size))
+        errs() << *c << "\n";
+      else
+        errs() << "(not printed: " << dagSize(c) << " nodes as a DAG, more than "
+               << MaxCorePrintNodes << " as a tree)\n";
+    }
+    errs() << "CORE END\n";
+  }
+
+  /// --log=bmc_core after the generic engine answered unsat (plan 3.3):
+  /// prints the core as the direct engine does, or warns why there is none
+  /// (no CORE lines: an empty block would read as "nothing is needed"). The
+  /// answer is flushed first: the core's checks can take long, and a run
+  /// stopped in them must not lose it. With --horn-bmc-check-core, Z3 checks
+  /// the core alone.
+  void printSolverCore(SolverBmcEngine &bmc) {
+    outs().flush();
+    errs().flush();
+    ExprVector core;
+    auto started = std::chrono::steady_clock::now();
+    uint64_t limit = static_cast<uint64_t>(BmcCoreTimeout) * 1000;
+    std::string why = bmc.unsatCore(
+        core, static_cast<unsigned>(std::min<uint64_t>(
+                  limit, std::numeric_limits<unsigned>::max())));
+    long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - started)
+                  .count();
+    if (why.empty()) {
+      printCore(core);
+    } else {
+      WARN << "no unsat core: " << why;
+    }
+    if (BmcCheckCore.empty())
+      return;
+    std::error_code ec;
+    llvm::raw_fd_ostream log(BmcCheckCore, ec,
+                             llvm::sys::fs::OF_Append | llvm::sys::fs::OF_Text);
+    if (ec) {
+      ERR << "cannot open " << BmcCheckCore << ": " << ec.message();
+      return;
+    }
+    if (!why.empty()) {
+      log << "NO-CORE " << ms << " ms " << why << "\n";
+      return;
+    }
+    // -- a fresh Z3 solver: the core alone must be unsat
+    solver::z3_solver_impl z3(bmc.efac());
+    z3.set_timeout(60000);
+    for (Expr e : core)
+      z3.add(e);
+    SolverResult r = z3.check();
+    log << (r == SolverResult::UNSAT ? "CORE-UNSAT"
+            : r == SolverResult::SAT ? "CORE-SAT"
+                                     : "CORE-UNKNOWN")
+        << " " << core.size() << " of "
+        << ExprSet(bmc.getFormula().begin(), bmc.getFormula().end()).size()
+        << " " << ms << " ms\n";
   }
 
   void runSolverBmcEngine(SolverBmcEngine &bmc, Function &F) {
@@ -512,6 +634,9 @@ public:
       Stats::sset("Result", "FALSE");
     else if (res == SolverResult::UNSAT)
       Stats::sset("Result", "TRUE");
+
+    // -- a second check, with cores on: only if asked for (plan 3.3)
+    LOG("bmc_core", if (res == SolverResult::UNSAT) printSolverCore(bmc));
 
     LOG("cex", {
       if (res == SolverResult::SAT) {

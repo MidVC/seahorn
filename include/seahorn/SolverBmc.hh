@@ -63,6 +63,8 @@ protected:
   SymStore m_ctxState;
   /// path-condition for m_cps
   ExprVector m_side;
+  /// the limit of setTimeout() (0: none)
+  unsigned m_timeout_ms = 0;
 
 public:
   SolverBmcEngine(OperationalSemantics &sem,
@@ -79,9 +81,24 @@ public:
   /// checks satisfiability of the path condition
   virtual SolverResult solve();
 
+  /// After solve() answered UNSAT: turns on the solver's cores of
+  /// assertions, checks again, and on UNSAT takes the side conditions in the
+  /// solver's core (a core, not necessarily a minimal one). Then checks them
+  /// alone in a fresh solver of the same kind, and appends them to \p out
+  /// only if that check is UNSAT too. Each of the two checks is limited to
+  /// \p timeout_ms (0: none), or to setTimeout()'s limit if that is smaller
+  /// and not 0. Returns "" with the core, or why there is none (\p out
+  /// unchanged): the last answer was not unsat, the solver gives no cores of
+  /// assertions, either check was not unsat, or the core was empty.
+  /// result() stays solve()'s answer; setTimeout()'s limit is restored.
+  std::string unsatCore(ExprVector &out, unsigned timeout_ms = 0);
+
   /// limits each check of the solver to \p ms milliseconds (0: none);
   /// false if the solver cannot (see Solver::set_timeout)
-  bool setTimeout(unsigned ms) { return m_new_smt_solver->set_timeout(ms); }
+  bool setTimeout(unsigned ms) {
+    m_timeout_ms = ms;
+    return m_new_smt_solver->set_timeout(ms);
+  }
 
   /// get model if side condition evaluated to sat.
   virtual Solver::model_ref getModel() {

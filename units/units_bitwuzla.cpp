@@ -4079,6 +4079,180 @@ SolverResult timed(const std::function<SolverResult()> &f, long &ms,
 }
 } // namespace
 
+TEST_CASE("bitwuzla.cores of assertions") {
+  // -- plan 3.3, criterion C1: enable_assertion_cores(), then the core of a
+  // -- plain check
+  Env env;
+  EZ3 z3(env.efac);
+  bitwuzla_solver_impl bzla;
+  Solver &s = bzla;
+  Expr x = env.bvc("x", 8), y = env.bvc("y", 8), p = env.boolc("p");
+  Expr x1 = mk<EQ>(x, env.num(1, 8)), x2 = mk<EQ>(x, env.num(2, 8)),
+       y2 = mk<EQ>(y, env.num(2, 8)), y3 = mk<EQ>(y, env.num(3, 8));
+  Expr F = mk<FALSE>(env.efac);
+  // -- \p core is a core of \p as: non-empty, each element one of them (the
+  // -- same Expr), each once, in their order, and unsat for Z3 alone
+  auto isCore = [&](const ExprVector &core, const ExprVector &as) {
+    if (core.empty())
+      return false;
+    long last = -1;
+    for (Expr c : core) {
+      auto it = std::find(as.begin(), as.end(), c);
+      if (it == as.end() || it - as.begin() <= last)
+        return false;
+      last = it - as.begin();
+    }
+    return z3Check(z3, core) == SolverResult::UNSAT;
+  };
+  // -- the core of the last check, and what was logged
+  auto coreOf = [&](std::string &err) {
+    ExprVector c;
+    err = stderrOf([&] { s.unsat_core(c); });
+    return c;
+  };
+  std::string err;
+
+  // -- not asked for: nothing after a plain unsat check, and no error
+  for (Expr e : {x1, y2, x2})
+    CHECK(s.add(e));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  CHECK(coreOf(err).empty());
+  CHECK(err.empty());
+
+  // -- asked for: the core leaves y = 2 out
+  CHECK(s.enable_assertion_cores());
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  ExprVector core = coreOf(err);
+  CHECK(err.empty());
+  CHECK(isCore(core, {x1, y2, x2}));
+  CHECK(core == ExprVector({x1, x2}));
+  // -- appended to what out has; asked twice, the same
+  ExprVector out{p};
+  s.unsat_core(out);
+  CHECK(out == ExprVector({p, x1, x2}));
+
+  // -- an Expr asserted twice comes back once
+  s.reset();
+  CHECK(s.enable_assertion_cores());
+  for (Expr e : {x2, x1, x2})
+    CHECK(s.add(e));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  core = coreOf(err);
+  CHECK(isCore(core, {x2, x1}));
+  CHECK(std::count(core.begin(), core.end(), x2) == 1);
+
+  // -- reset() turns it off
+  s.reset();
+  CHECK(s.add(x1));
+  CHECK(s.add(x2));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  CHECK(coreOf(err).empty());
+  CHECK(err.empty());
+
+  // -- turned on with scopes open: they stay, and the core is of the
+  // -- assertions of open scopes
+  s.reset();
+  CHECK(s.add(x1));
+  s.push();
+  CHECK(s.add(y2));
+  s.push();
+  CHECK(s.add(x2));
+  CHECK(s.enable_assertion_cores());
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  core = coreOf(err);
+  CHECK(isCore(core, {x1, y2, x2}));
+  CHECK(core == ExprVector({x1, x2}));
+  s.pop();
+  REQUIRE(s.check() == SolverResult::SAT);
+  s.push();
+  CHECK(s.add(y3));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  core = coreOf(err);
+  CHECK(core == ExprVector({y2, y3}));
+  s.pop();
+  s.pop();
+  // -- only x = 1 is left
+  REQUIRE(s.check() == SolverResult::SAT);
+
+  // -- it ends the life of a model, as add() does
+  Solver::model_ref m = s.get_model();
+  CHECK(m->eval(x, true) == env.num(1, 8));
+  CHECK(s.enable_assertion_cores());
+  Expr after;
+  err = stderrOf([&] { after = m->eval(x, true); });
+  CHECK(isOpX<NONDET>(after));
+  CHECK(err.find("used after the solver changed") != std::string::npos);
+  // -- and of a core
+  CHECK(s.add(x2));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  CHECK(s.enable_assertion_cores());
+  core = coreOf(err);
+  CHECK(core.empty());
+  CHECK(err.find("unsat_core needs") != std::string::npos);
+
+  // -- after a check with assumptions (cores already on): the assumption
+  // -- core as before; then a plain check gives the core of assertions
+  s.reset();
+  CHECK(s.add(mk<IMPL>(p, x2)));
+  CHECK(s.add(x1));
+  ExprVector as{p};
+  REQUIRE(s.check_with_assumptions(lits(as)) == SolverResult::UNSAT);
+  CHECK(s.enable_assertion_cores());
+  REQUIRE(s.check_with_assumptions(lits(as)) == SolverResult::UNSAT);
+  CHECK(coreOf(err) == ExprVector({p}));
+  CHECK(s.add(p));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  core = coreOf(err);
+  CHECK(isCore(core, {mk<IMPL>(p, x2), x1, p}));
+  // -- with no assumptions given: the core of assertions too
+  ExprVector none;
+  REQUIRE(s.check_with_assumptions(lits(none)) == SolverResult::UNSAT);
+  CHECK(coreOf(err) == core);
+
+  // -- false asserted is a core by itself
+  s.reset();
+  CHECK(s.enable_assertion_cores());
+  CHECK(s.add(y2));
+  CHECK(s.add(F));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  CHECK(coreOf(err) == ExprVector({F}));
+  CHECK(err.empty());
+
+  // -- no core after sat, after unknown (a time limit; an assertion not
+  // -- encoded), and none from a check that is not the last
+  auto noCore = [&](const char *when) {
+    ExprVector c = coreOf(err);
+    CHECK_MESSAGE(c.empty(), when);
+    CHECK_MESSAGE(err.find("unsat_core needs") != std::string::npos, when);
+  };
+  s.reset();
+  CHECK(s.enable_assertion_cores());
+  CHECK(s.add(x1));
+  REQUIRE(s.check() == SolverResult::SAT);
+  noCore("after sat");
+  s.reset();
+  CHECK(s.enable_assertion_cores());
+  Expr z = env.bvc("z", 64);
+  CHECK(s.add(factors(
+      env, z, bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac))));
+  s.set_timeout(1);
+  REQUIRE(s.check() == SolverResult::UNKNOWN);
+  noCore("after a time limit");
+  s.set_timeout(0);
+  s.reset();
+  CHECK(s.enable_assertion_cores());
+  CHECK(s.add(x1));
+  CHECK(s.add(x2));
+  Expr i = bind::intConst(mkTerm<std::string>("i", env.efac));
+  stderrOf([&] { CHECK_FALSE(s.add(mk<EQ>(mk<BV2INT>(x), i))); });
+  REQUIRE(s.check() == SolverResult::UNKNOWN);
+  noCore("after an assertion not encoded");
+
+  // -- the Z3 adapter gives none, and says so
+  solver::z3_solver_impl z3s(env.efac);
+  CHECK_FALSE(z3s.enable_assertion_cores());
+}
+
 TEST_CASE("bitwuzla.set_timeout on ground checks") {
   // -- plan 2.2, criteria T1 and T2, for the Bitwuzla and the Z3 adapter
   Env env;
@@ -4928,6 +5102,13 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
   std::mt19937 lrng(seed + 7);
   const unsigned shortLimits[] = {1, 2, 5, 10, 50};
   unsigned short_checks = 0, short_unknown = 0;
+  // -- plan 3.3: half of the scripts turn cores of assertions on, at a step
+  // -- drawn from a generator of their own (the scripts stay the same)
+  std::mt19937 crng(seed + 11);
+  unsigned cores_enabled = 0, cores_on_checks = 0, assertion_cores = 0,
+           bad_assertion_cores = 0, smaller_assertion_cores = 0,
+           assertion_cores_undecided = 0, fallback_cores = 0,
+           unasked_cores = 0;
   auto anyOf = [](const ExprVector &es, bool (*pred)(Expr)) {
     return std::any_of(es.begin(), es.end(), pred);
   };
@@ -4983,6 +5164,10 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
     }
     // -- BITWUZLA_FUZZ_TRACE=1 prints every step
     const bool trace = envOr("BITWUZLA_FUZZ_TRACE", 0);
+    // -- plan 3.3: cores of assertions from this step on (16: never)
+    const unsigned enableAt =
+        uniformBelow(crng, 2) ? uniformBelow(crng, 16) : 16;
+    bool assertionCores = false;
     // -- a check of this script met an equality of arrays with a
     // -- const-array (unknown to Bitwuzla with unsat assumptions on)
     bool constArraySeen = false;
@@ -4992,6 +5177,17 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
     bool lost = false;
     const bool failures = k % 8 == 5;
     for (unsigned step = 0; step < 16 && ok; ++step) {
+      if (step == enableAt) {
+        ++cores_enabled;
+        assertionCores = true;
+        if (!s.enable_assertion_cores()) {
+          ++forced_wrong;
+          MESSAGE("script " << k << ": cores of assertions refused");
+        }
+        if (trace)
+          llvm::errs() << "script " << k << " step " << step
+                       << ": cores of assertions on\n";
+      }
       unsigned c = pick(100);
       if (c < 25 && failures && pick(6) == 0) {
         // -- not encoded: add says so, and checks answer unknown until the
@@ -5183,10 +5379,60 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
                             << answerName(zr));
           continue;
         }
+        cores_on_checks += assertionCores;
         if (r == SolverResult::UNSAT) {
           ++unsat;
-          if (as.empty())
+          if (as.empty()) {
+            // -- plan 3.3: the core of assertions if asked for (non-empty, a
+            // -- subsequence of the open assertions, each once, unsat for Z3
+            // -- alone); nothing, and no error, otherwise
+            ExprVector core;
+            std::string err = stderrOf([&] { s.unsat_core(core); });
+            if (!assertionCores) {
+              if (!core.empty() || !err.empty()) {
+                ++unasked_cores;
+                MESSAGE("script " << k << ": a core of " << core.size()
+                                  << " assertions not asked for; " << err);
+              }
+              continue;
+            }
+            ++assertion_cores;
+            // -- the fallback (every assertion) is still a core
+            bool shape = !core.empty();
+            if (!err.empty()) {
+              if (err.find("the core is every assertion") != std::string::npos)
+                ++fallback_cores;
+              else
+                shape = false;
+            }
+            long last = -1;
+            for (Expr e : core) {
+              auto it = std::find(all.begin(), all.end(), e);
+              if (it == all.end() || it - all.begin() <= last) {
+                shape = false;
+                break;
+              }
+              last = it - all.begin();
+            }
+            if (core.size() < ExprSet(all.begin(), all.end()).size())
+              ++smaller_assertion_cores;
+            if (!shape) {
+              ++bad_assertion_cores;
+              MESSAGE("script " << k
+                                << ": a core of assertions that is empty, or "
+                                   "not a subsequence of them; "
+                                << err);
+              continue;
+            }
+            SolverResult cz = z3Check(z3, core, solve_ms);
+            if (cz == SolverResult::UNKNOWN) {
+              ++assertion_cores_undecided;
+            } else if (cz != SolverResult::UNSAT) {
+              ++bad_assertion_cores;
+              MESSAGE("script " << k << ": z3 finds a core of assertions sat");
+            }
             continue;
+          }
           // -- the core: assumptions given, the same Exprs, each once, in
           // -- their order, unsat with the assertions
           ExprVector core;
@@ -5353,7 +5599,13 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
           << " pops with no scope, " << forced_checks << " checks and "
           << forced_prints << " prints that had to fail, " << forced_wrong
           << " did not; short limits (1-50 ms): " << short_checks << " checks, "
-          << short_unknown << " ran out");
+          << short_unknown << " ran out; cores of assertions: on in "
+          << cores_enabled << " scripts, " << cores_on_checks
+          << " checks with them on, " << assertion_cores << " cores ("
+          << smaller_assertion_cores << " smaller than the assertions, "
+          << fallback_cores << " every assertion), " << bad_assertion_cores
+          << " bad, " << assertion_cores_undecided << " undecided, "
+          << unasked_cores << " not asked for");
   CHECK(not_encoded == 0);
   CHECK(disagreements == 0);
   // -- the limit acts (with enough checks under a short one to tell)
@@ -5367,6 +5619,10 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
   }
   CHECK(z3_unknown_plain == 0);
   CHECK(bad_cores == 0);
+  CHECK(bad_assertion_cores == 0);
+  // -- (plan 3.3 review: the fallback means Bitwuzla gave no usable core)
+  CHECK(fallback_cores == 0);
+  CHECK(unasked_cores == 0);
   CHECK(bad_models == 0);
   CHECK(non_values == 0);
   CHECK(print_errors == 0);
@@ -5387,6 +5643,7 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
     if (complete) {
       CHECK(unsat >= checks / 10);
       CHECK(cores > 0);
+      CHECK(assertion_cores > 0);
     }
     return;
   }
@@ -5398,6 +5655,8 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
   CHECK(assumed >= checks / 4);
   CHECK(cores > 0);
   CHECK(smaller_cores >= cores / 10);
+  CHECK(assertion_cores > 0);
+  CHECK(smaller_assertion_cores >= assertion_cores / 10);
   CHECK(prints > 0);
 }
 

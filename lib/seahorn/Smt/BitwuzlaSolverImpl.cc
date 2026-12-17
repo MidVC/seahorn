@@ -91,7 +91,8 @@ static const char *refusedReason(Option o) {
   case Option::PRODUCE_UNSAT_ASSUMPTIONS:
   case Option::PRODUCE_UNSAT_CORES:
     return "the adapter sets it (models for counterexamples; cores from the "
-           "first check with assumptions)";
+           "first check with assumptions, or when cores of assertions are "
+           "asked for)";
   case Option::TIME_LIMIT_PER:
     return "the time limit is --horn-bmc-solver-timeout";
   case Option::PRODUCE_INTERPOLANTS:
@@ -642,10 +643,12 @@ std::vector<size_t> bitwuzla_solver_impl::levels() const {
 // -- (variable substitution, skeleton preprocessing, embedded constraints)
 // -- and tracks every assertion in the bit-blaster; a check that answered
 // -- sat answered unknown with it (bitwuzla.model after an equality of
-// -- narrow arrays). So it is turned on only by the first assumption check:
-// -- a new instance gets the assertions again, in their scopes. Mono BMC
-// -- never checks under assumptions. reset() turns it off again (Path BMC
-// -- checks paths plainly between its cores; review of step 1.8).
+// -- narrow arrays). So it is turned on only by the first assumption check,
+// -- or by enable_assertion_cores(): a new instance gets the assertions
+// -- again, in their scopes. Mono BMC never checks under assumptions, and
+// -- asks for cores of assertions only after its answer (plan 3.3). reset()
+// -- turns it off again (Path BMC checks paths plainly between its cores;
+// -- review of step 1.8).
 void bitwuzla_solver_impl::enableCores() {
   if (m_cores)
     return;
@@ -720,8 +723,11 @@ void bitwuzla_solver_impl::unsat_core(ExprVector &out) {
     return;
   }
   // -- after check(), or with no assumptions: the assertions alone are unsat
-  if (m_assumptions.empty())
+  if (m_assumptions.empty()) {
+    if (m_assertion_cores)
+      assertionCore(out);
     return;
+  }
   try {
     std::vector<bitwuzla::Term> unsat = m_bzla->get_unsat_assumptions();
     std::unordered_set<bitwuzla::Term> core(unsat.begin(), unsat.end());
@@ -747,6 +753,49 @@ void bitwuzla_solver_impl::unsat_core(ExprVector &out) {
   // -- the check was unsat, so all the assumptions are a core
   for (auto &ta : m_assumptions)
     out.push_back(ta.second);
+}
+
+bool bitwuzla_solver_impl::enable_assertion_cores() {
+  changed();
+  enableCores();
+  m_assertion_cores = true;
+  return true;
+}
+
+// -- Bitwuzla maps its core back to the assertions as given
+// -- (solving_context.cpp:147-166), but checks that each term is one only in
+// -- a debug build (preprocessor.cpp:203-210); it starts from the constant
+// -- false when preprocessing found the assertions inconsistent. So an empty
+// -- core, or one with a term that was not asserted, gives every assertion:
+// -- a core all the same, since the check was unsat (plan 3.3).
+void bitwuzla_solver_impl::assertionCore(ExprVector &out) {
+  try {
+    std::vector<bitwuzla::Term> core = m_bzla->get_unsat_core();
+    std::unordered_set<bitwuzla::Term> in(core.begin(), core.end());
+    std::unordered_set<bitwuzla::Term> asserted(m_terms.begin(),
+                                                m_terms.end());
+    bool known =
+        !in.empty() &&
+        std::all_of(in.begin(), in.end(), [&](const bitwuzla::Term &t) {
+          return asserted.count(t) != 0;
+        });
+    if (known) {
+      // -- each term once: erase() finds it only the first time
+      for (size_t i = 0, n = m_terms.size(); i < n; ++i)
+        if (in.erase(m_terms[i]))
+          out.push_back(m_assertions[i]);
+      return;
+    }
+    ERR << "Bitwuzla adapter: Bitwuzla's unsat core is empty or names a term "
+           "that was not asserted; the core is every assertion";
+  } catch (std::exception &ex) {
+    ERR << "Bitwuzla adapter: no unsat core from Bitwuzla (" << ex.what()
+        << "); the core is every assertion";
+  }
+  std::unordered_set<bitwuzla::Term> seen;
+  for (size_t i = 0, n = m_terms.size(); i < n; ++i)
+    if (seen.insert(m_terms[i]).second)
+      out.push_back(m_assertions[i]);
 }
 
 void bitwuzla_solver_impl::push() {
@@ -794,6 +843,7 @@ void bitwuzla_solver_impl::reset() {
   // -- a fresh instance, without unsat assumptions; the TermManager and the
   // -- encoder's cache stay valid
   m_cores = false;
+  m_assertion_cores = false;
   m_options.set(Option::PRODUCE_UNSAT_ASSUMPTIONS, false);
   m_bzla.reset();
   m_bzla = newInstance();

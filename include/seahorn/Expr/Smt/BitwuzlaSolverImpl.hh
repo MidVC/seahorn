@@ -39,8 +39,13 @@ namespace solver {
 /// check_with_assumptions() checks under assumptions, which must be Bool.
 /// One that cannot be encoded, or is not Bool, makes that check UNKNOWN.
 /// After an UNSAT check, unsat_core() gives the original assumption Exprs
-/// that Bitwuzla found unsat with the assertions (empty after a plain
-/// check()); at any other time it logs an error and gives nothing.
+/// that Bitwuzla found unsat with the assertions. After an UNSAT plain
+/// check() (or one with no assumptions) it gives nothing, unless
+/// enable_assertion_cores() was called since the last reset(): then it gives
+/// the asserted Exprs whose terms are in Bitwuzla's unsat core, each term
+/// once, in the order asserted (or every assertion, with an error logged,
+/// if Bitwuzla's core is empty, names a term that was not asserted, or
+/// cannot be had). At any other time it logs an error and gives nothing.
 ///
 /// to_smt_lib() prints the assertions as they were added (see
 /// BitwuzlaSmtLib.hh), never Bitwuzla's preprocessed formula. With an
@@ -103,8 +108,16 @@ public:
 
   /// The assumptions of the last check that Bitwuzla found unsat with the
   /// assertions, appended to \p out as the Exprs given, each once, in their
-  /// order. Needs the last check to be UNSAT, with no change since.
+  /// order; with no assumptions, the core of assertions if they are turned
+  /// on (see above). Needs the last check to be UNSAT, with no change since.
   void unsat_core(expr::ExprVector &out) override;
+
+  /// Turns on cores of assertions until reset(), and with them unsat
+  /// assumptions: unless a check with assumptions turned those on already,
+  /// a new Bitwuzla instance with the assertions in their scopes, as at the
+  /// first check with assumptions. Ends the life of models and cores.
+  /// Returns true.
+  bool enable_assertion_cores() override;
 
   void push() override;
   void pop() override;
@@ -168,6 +181,11 @@ private:
   void enableCores();
   /// PRODUCE_UNSAT_ASSUMPTIONS is on
   bool m_cores = false;
+  /// enable_assertion_cores() was called since the last reset()
+  bool m_assertion_cores = false;
+  /// Appends the core of assertions of the last check to \p out; see
+  /// unsat_core()
+  void assertionCore(expr::ExprVector &out);
 
   bitwuzla::Options m_options;
   /// the options set by --horn-bw-opt (or the settings), by option

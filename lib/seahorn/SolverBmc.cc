@@ -74,6 +74,61 @@ solver::SolverResult SolverBmcEngine::solve() {
   return m_result;
 }
 
+// -- plan 3.3: the core comes from a second check, so the answer printed is
+// -- the first check's, made without cores (turning them on changes
+// -- Bitwuzla's preprocessing). As the direct engine does (Bmc.cc), at the
+// -- cost of another check, only when a core is asked for. With cores on,
+// -- Bitwuzla turns off variable substitution, so the second check can take
+// -- far longer than the first (a*c == c*b from a == b: 0.2 s, then no end):
+// -- hence its limit. The core is then checked alone in a fresh solver, so
+// -- a core is given only if it is unsat (Bitwuzla's own check of its cores
+// -- is off in release builds, and ignores time limits)
+static const char *answerName(solver::SolverResult r) {
+  return r == solver::SolverResult::SAT       ? "sat"
+         : r == solver::SolverResult::UNSAT   ? "unsat"
+         : r == solver::SolverResult::UNKNOWN ? "unknown"
+                                              : "error";
+}
+
+std::string SolverBmcEngine::unsatCore(ExprVector &out, unsigned timeout_ms) {
+  if (m_result != solver::SolverResult::UNSAT)
+    return "the last answer was not unsat";
+  if (!m_new_smt_solver->enable_assertion_cores())
+    return "this solver gives no cores of assertions";
+  unsigned limit = timeout_ms;
+  if (m_timeout_ms > 0 && (limit == 0 || m_timeout_ms < limit))
+    limit = m_timeout_ms;
+  m_new_smt_solver->set_timeout(limit);
+  solver::SolverResult r = m_new_smt_solver->check();
+  m_new_smt_solver->set_timeout(m_timeout_ms);
+  if (r == solver::SolverResult::SAT)
+    ERR << "with cores on, the check answered sat after unsat without them: "
+           "one of the two answers is wrong";
+  if (r != solver::SolverResult::UNSAT)
+    return std::string("with cores on, the check answered ") + answerName(r);
+  ExprVector core;
+  m_new_smt_solver->unsat_core(core);
+  if (core.empty())
+    return "the solver gave an empty core";
+  std::unique_ptr<solver::Solver> fresh;
+#ifdef WITH_BITWUZLA
+  if (m_solver_kind == solver::SolverKind::BITWUZLA)
+    fresh = std::make_unique<solver::bitwuzla_solver_impl>();
+#endif
+  if (!fresh)
+    return "this solver cannot check a core alone";
+  fresh->set_timeout(limit);
+  for (Expr e : core)
+    fresh->add(e);
+  r = fresh->check();
+  if (r == solver::SolverResult::SAT)
+    ERR << "the solver's unsat core is sat on its own: no core is given";
+  if (r != solver::SolverResult::UNSAT)
+    return std::string("the core alone answered ") + answerName(r);
+  out.insert(out.end(), core.begin(), core.end());
+  return "";
+}
+
 void SolverBmcEngine::encode(bool assert_formula) {
 
   // -- only run the encoding once

@@ -56,7 +56,13 @@ public:
 
   /** Return an unsatisfiable core */
   virtual void unsat_core(expr::ExprVector& out) = 0;
-  
+
+  /** Turn on cores of assertions until reset(): after a later check() that
+      answers UNSAT, unsat_core() gives asserted formulas that are unsat
+      together. Like add(), it ends the life of models and cores. Returns
+      false if this solver cannot give them (then nothing changes). **/
+  virtual bool enable_assertion_cores() { return false; }
+
   /** Push a context */
   virtual void push() = 0;
   
