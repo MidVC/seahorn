@@ -28,11 +28,13 @@
 #include <limits>
 #include <poll.h>
 #include <stdexcept>
+#include <string>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -96,14 +98,9 @@ static const char *refusedReason(Option o) {
   case Option::TIME_LIMIT_PER:
     return "the time limit is --horn-bmc-solver-timeout";
   case Option::PRODUCE_INTERPOLANTS:
-  case Option::INTERPOLANTS_ALGO:
-  case Option::INTERPOLANTS_LIFT:
-  case Option::INTERPOLANTS_SUBST:
-  case Option::INTERPOLANTS_SIMP:
-  case Option::INTERPOLANTS_STATS:
+    return "the adapter sets it (when interpolants are asked for)";
   case Option::INTERPOLANTS_PRINT_STATS:
-  case Option::DBG_CHECK_INTERPOLANT:
-    return "SeaHorn asks Bitwuzla for no interpolants";
+    return "it prints to standard output";
   case Option::WRITE_AIGER:
   case Option::WRITE_CNF:
     return "it writes files";
@@ -654,6 +651,10 @@ void bitwuzla_solver_impl::enableCores() {
     return;
   m_cores = true;
   m_options.set(Option::PRODUCE_UNSAT_ASSUMPTIONS, true);
+  rebuild("unsat assumptions");
+}
+
+void bitwuzla_solver_impl::rebuild(const char *what) {
   LOG("bw.opts", llvm::errs() << "Bitwuzla options: "
                               << optionsInUse(m_options, m_set) << "\n");
   try {
@@ -669,9 +670,9 @@ void bitwuzla_solver_impl::enableCores() {
       fresh->push(1);
     m_bzla = std::move(fresh);
   } catch (std::exception &ex) {
-    ERR << "Bitwuzla adapter: cannot turn on unsat assumptions: " << ex.what();
+    ERR << "Bitwuzla adapter: cannot turn on " << what << ": " << ex.what();
     if (m_lost.empty())
-      m_lost = std::string("turning on unsat assumptions failed: ") + ex.what();
+      m_lost = std::string("turning on ") + what + " failed: " + ex.what();
   }
 }
 
@@ -798,6 +799,99 @@ void bitwuzla_solver_impl::assertionCore(ExprVector &out) {
       out.push_back(m_assertions[i]);
 }
 
+bool bitwuzla_solver_impl::enable_interpolants() {
+  changed();
+  if (!m_interpolants) {
+    m_interpolants = true;
+    m_options.set(Option::PRODUCE_INTERPOLANTS, true);
+    rebuild("interpolants");
+  }
+  return true;
+}
+
+// -- Bitwuzla interpolates from the preprocessed assertions or from the
+// -- bit-level proof (interpolator.cpp:285-330), and refuses with an
+// -- exception, for lemmas that mix A and B or use fresh variables
+// -- (bv_interpolator.cpp:249-326), which array lemmas can do. It wants
+// -- every term of an increment asserted (bitwuzla.cpp:1722-1726); an empty
+// -- increment cannot be written in SMT-LIB, so it never gets one (plan 3.4).
+std::string
+bitwuzla_solver_impl::interpolants(const std::vector<ExprVector> &parts,
+                                   ExprVector &out) {
+  if (!m_interpolants)
+    return "interpolants are not turned on";
+  if (m_unsat_generation != m_generation)
+    return "the last check did not answer unsat, or the solver changed since";
+  if (!m_assumptions.empty())
+    return "the last check had assumptions";
+  if (m_assertions.empty())
+    return "there are no assertions";
+  ExprFactory &efac = m_assertions.front()->efac();
+
+  // -- the term of each open assertion, and the distinct ones
+  std::unordered_map<Expr, bitwuzla::Term> termOf;
+  for (size_t i = 0, n = m_assertions.size(); i < n; ++i)
+    termOf.emplace(m_assertions[i], m_terms[i]);
+  std::unordered_set<bitwuzla::Term> all(m_terms.begin(), m_terms.end());
+
+  // -- each part as the terms not in an earlier one: Bitwuzla gets those
+  // -- that are not empty and leave B not empty
+  std::unordered_set<bitwuzla::Term> inA;
+  std::vector<std::vector<bitwuzla::Term>> asked;
+  // -- for each part: the index of its interpolant in Bitwuzla's answer, or
+  // -- ALL_TRUE / ALL_FALSE
+  const long ALL_TRUE = -1, ALL_FALSE = -2;
+  std::vector<long> from;
+  for (size_t i = 0, n = parts.size(); i < n; ++i) {
+    std::vector<bitwuzla::Term> inc;
+    for (Expr e : parts[i]) {
+      auto it = termOf.find(e);
+      if (it == termOf.end())
+        return "part " + std::to_string(i) + " has an Expr that is not an "
+               "open assertion";
+      if (inA.insert(it->second).second)
+        inc.push_back(it->second);
+    }
+    if (inA.empty())
+      from.push_back(ALL_TRUE);
+    else if (inA.size() == all.size())
+      from.push_back(ALL_FALSE);
+    else if (inc.empty())
+      // -- A did not grow, so B is the same: the interpolant before
+      from.push_back(from.back());
+    else {
+      from.push_back(static_cast<long>(asked.size()));
+      asked.push_back(std::move(inc));
+    }
+  }
+
+  std::vector<bitwuzla::Term> itps;
+  if (!asked.empty()) {
+    try {
+      itps = m_bzla->get_interpolants(asked);
+    } catch (std::exception &ex) {
+      return std::string("Bitwuzla gives no interpolants: ") + ex.what();
+    }
+    if (itps.size() != asked.size())
+      return "Bitwuzla gave " + std::to_string(itps.size()) +
+             " interpolants for " + std::to_string(asked.size()) +
+             " increments";
+  }
+  std::vector<Expr> read;
+  for (const bitwuzla::Term &t : itps) {
+    std::string why;
+    Expr e = m_marshal.decode_term(t, efac, why);
+    if (!e)
+      return "an interpolant has a term SeaHorn cannot read: " + why;
+    read.push_back(e);
+  }
+  for (long k : from)
+    out.push_back(k == ALL_TRUE    ? mk<TRUE>(efac)
+                  : k == ALL_FALSE ? mk<FALSE>(efac)
+                                   : read[static_cast<size_t>(k)]);
+  return "";
+}
+
 void bitwuzla_solver_impl::push() {
   changed();
   try {
@@ -844,7 +938,9 @@ void bitwuzla_solver_impl::reset() {
   // -- encoder's cache stay valid
   m_cores = false;
   m_assertion_cores = false;
+  m_interpolants = false;
   m_options.set(Option::PRODUCE_UNSAT_ASSUMPTIONS, false);
+  m_options.set(Option::PRODUCE_INTERPOLANTS, false);
   m_bzla.reset();
   m_bzla = newInstance();
   m_unsupported.clear();

@@ -149,6 +149,8 @@ void VCGen::genVcForCpEdge(OpSemContext &ctx, const CpEdge &edge,
     // -- check that the current side condition is consistent
     if (smt)
       checkSideAtBb(head, ctx.side(), bbV, *smt, edge, bb);
+    if (m_blockEnds)
+      m_blockEnds->push_back({&bb, static_cast<unsigned>(ctx.side().size())});
   }
 
   if (includePhi) {
@@ -159,6 +161,9 @@ void VCGen::genVcForCpEdge(OpSemContext &ctx, const CpEdge &edge,
     // -- check consistency of side-conditions at the end
     if (smt)
       checkSideAtEnd(head, ctx.side(), *smt);
+    if (m_blockEnds)
+      m_blockEnds->push_back(
+          {&target.bb(), static_cast<unsigned>(ctx.side().size())});
   }
 }
 

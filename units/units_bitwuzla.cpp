@@ -16,6 +16,7 @@
 #include "seahorn/Expr/Smt/MarshalBitwuzla.hh"
 #include "seahorn/Expr/Smt/Z3SolverImpl.hh"
 #include "seahorn/PathBmcMuc.hh"
+#include "seahorn/SolverBmc.hh"
 #include "seahorn/Support/SeaDebug.h"
 
 #include "bitwuzla/cpp/parser.h"
@@ -4253,6 +4254,687 @@ TEST_CASE("bitwuzla.cores of assertions") {
   CHECK_FALSE(z3s.enable_assertion_cores());
 }
 
+/// The constants (as bind::IsConst) in \p e, without recursion
+ExprSet constantsIn(Expr e) {
+  ExprSet cs;
+  anySubterm(e, [&](Expr x) {
+    if (bind::IsConst()(x))
+      cs.insert(x);
+    return false;
+  });
+  return cs;
+}
+
+/// \p e has no array, function or binder: Bitwuzla interpolates it from the
+/// bit-level proof or by substitution, without lemmas
+bool bitVectorOnly(Expr e) {
+  return !anySubterm(e, [](Expr x) {
+    return isOpX<ARRAY_TY>(x) || isOpX<SELECT>(x) || isOpX<STORE>(x) ||
+           isOpX<CONST_ARRAY>(x) || isOpX<LAMBDA>(x) || isOpX<FORALL>(x) ||
+           isOpX<EXISTS>(x);
+  });
+}
+
+/// Z3's verdict on interpolants \p itps of the increments \p parts of the
+/// assertions \p all: "" if each I_i has A_i -> I_i, I_i & B_i unsat, the
+/// step I_{i-1} & part i -> I_i, and only constants of both A_i and B_i;
+/// otherwise what failed first, starting with "bad" (Z3 says sat, or a
+/// constant is not shared) or "undecided"
+std::string z3OnInterpolants(EZ3 &z3, const ExprVector &all,
+                             const std::vector<ExprVector> &parts,
+                             const ExprVector &itps) {
+  if (itps.size() != parts.size())
+    return "bad: " + std::to_string(itps.size()) + " interpolants for " +
+           std::to_string(parts.size()) + " parts";
+  std::string undecided;
+  ExprSet inA;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    inA.insert(parts[i].begin(), parts[i].end());
+    ExprVector A(inA.begin(), inA.end()), B;
+    for (Expr e : all)
+      if (!inA.count(e))
+        B.push_back(e);
+    Expr I = itps[i];
+    ExprSet cA, cB;
+    for (Expr e : A)
+      for (Expr c : constantsIn(e))
+        cA.insert(c);
+    for (Expr e : B)
+      for (Expr c : constantsIn(e))
+        cB.insert(c);
+    for (Expr c : constantsIn(I))
+      if (!cA.count(c) || !cB.count(c))
+        return "bad: interpolant " + std::to_string(i) +
+               " has a constant not in both sides";
+    ExprVector a = A, b = B, step = parts[i];
+    a.push_back(mk<NEG>(I));
+    b.push_back(I);
+    if (i > 0)
+      step.push_back(itps[i - 1]);
+    step.push_back(mk<NEG>(I));
+    for (auto [es, what] : {std::make_pair(&a, "A does not imply it"),
+                            std::make_pair(&b, "it is consistent with B"),
+                            std::make_pair(&step, "not inductive")}) {
+      SolverResult r = z3Check(z3, *es);
+      if (r == SolverResult::SAT)
+        return "bad: interpolant " + std::to_string(i) + ": " + what;
+      if (r != SolverResult::UNSAT && undecided.empty())
+        undecided =
+            "undecided: interpolant " + std::to_string(i) + ": " + what;
+    }
+  }
+  return undecided;
+}
+
+TEST_CASE("bitwuzla.interpolants") {
+  // -- plan 3.4, criterion C1: enable_interpolants(), then interpolants()
+  Env env;
+  EZ3 z3(env.efac);
+  bitwuzla_solver_impl bzla;
+  Solver &s = bzla;
+  // -- the probe's formula: y = x + 1, 16 < x < 240 | z = y, z < 5
+  Expr x = env.bvc("x", 8), y = env.bvc("y", 8), z = env.bvc("z", 8);
+  Expr a1 = mk<EQ>(y, mk<BADD>(x, env.num(1, 8)));
+  Expr a2 = mk<AND>(mk<BUGT>(x, env.num(0x10, 8)),
+                    mk<BULT>(x, env.num(0xf0, 8)));
+  Expr b1 = mk<EQ>(z, y), b2 = mk<BULT>(z, env.num(5, 8));
+  ExprVector all{a1, a2, b1, b2};
+  ExprVector out;
+  const std::string notUnsat =
+      "the last check did not answer unsat, or the solver changed since";
+
+  // -- the Z3 adapter gives none, and leaves out as it was
+  solver::z3_solver_impl z3s(env.efac);
+  Solver &zs = z3s;
+  CHECK_FALSE(zs.enable_interpolants());
+  out = {x};
+  CHECK(zs.interpolants({{a1}}, out) == "this solver gives no interpolants");
+  CHECK(out == ExprVector({x}));
+
+  // -- not turned on
+  for (Expr e : all)
+    CHECK(s.add(e));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  out.clear();
+  CHECK(s.interpolants({{a1, a2}}, out) == "interpolants are not turned on");
+  CHECK(out.empty());
+
+  // -- turned on: none until the next check
+  CHECK(s.enable_interpolants());
+  CHECK(s.interpolants({{a1, a2}}, out) == notUnsat);
+  CHECK(out.empty());
+
+  // -- the probe's partition: over y, then over z
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  std::vector<ExprVector> parts{{a1, a2}, {b1}};
+  CHECK(s.interpolants(parts, out) == "");
+  REQUIRE(out.size() == 2);
+  CHECK(z3OnInterpolants(z3, all, parts, out) == "");
+  CHECK(constantsIn(out[0]) == ExprSet({y}));
+  CHECK(constantsIn(out[1]) == ExprSet({z}));
+  // -- appended to what out has; asked twice, the same
+  ExprVector again{x};
+  CHECK(s.interpolants(parts, again) == "");
+  CHECK(again == ExprVector({x, out[0], out[1]}));
+
+  // -- empty parts: before A has anything, true; in the middle, the one
+  // -- before; once B is empty, false. An Expr given again counts once.
+  parts = {{}, {a1, a2}, {}, {a1, b1}, {b2}};
+  out.clear();
+  CHECK(s.interpolants(parts, out) == "");
+  REQUIRE(out.size() == 5);
+  CHECK(isOpX<TRUE>(out[0]));
+  CHECK(out[2] == out[1]);
+  CHECK(isOpX<FALSE>(out[4]));
+  CHECK(z3OnInterpolants(z3, all, parts, out) == "");
+  // -- a part that only repeats Exprs of earlier ones adds nothing: the
+  // -- interpolant before, not Bitwuzla's answer to the same partition
+  // -- asked again (mutation testing of plan 3.4)
+  parts = {{a1, a2}, {a1}, {b1}};
+  out.clear();
+  CHECK(s.interpolants(parts, out) == "");
+  REQUIRE(out.size() == 3);
+  CHECK(out[1] == out[0]);
+  CHECK(z3OnInterpolants(z3, all, parts, out) == "");
+
+  // -- an Expr that is not an assertion
+  out.clear();
+  CHECK(s.interpolants({{a1, mk<EQ>(x, y)}}, out) ==
+        "part 0 has an Expr that is not an open assertion");
+  CHECK(out.empty());
+
+  // -- with scopes open: right, and pop() still restores the assertions;
+  // -- an Expr of a popped scope is not an assertion
+  s.reset();
+  CHECK(s.add(a1));
+  s.push();
+  CHECK(s.add(a2));
+  s.push();
+  CHECK(s.add(b1));
+  CHECK(s.add(b2));
+  CHECK(s.enable_interpolants());
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  parts = {{a1}, {a2}, {b1}};
+  CHECK(s.interpolants(parts, out) == "");
+  CHECK(z3OnInterpolants(z3, all, parts, out) == "");
+  s.pop();
+  REQUIRE(s.check() == SolverResult::SAT);
+  s.push();
+  CHECK(s.add(mk<BULT>(y, env.num(5, 8))));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  out.clear();
+  CHECK(s.interpolants({{a1}, {b1}}, out) ==
+        "part 1 has an Expr that is not an open assertion");
+  CHECK(out.empty());
+  CHECK(s.interpolants({{a1}}, out) == "");
+  CHECK(z3OnInterpolants(z3, {a1, a2, mk<BULT>(y, env.num(5, 8))}, {{a1}},
+                         out) == "");
+  s.pop();
+  s.pop();
+  // -- only y = x + 1 is left
+  REQUIRE(s.check() == SolverResult::SAT);
+
+  // -- it ends the life of a model, as add() does
+  Solver::model_ref m = s.get_model();
+  CHECK(bv::is_bvnum(m->eval(y, true)));
+  std::string err;
+  CHECK(s.enable_interpolants());
+  Expr after;
+  err = stderrOf([&] { after = m->eval(y, true); });
+  CHECK(isOpX<NONDET>(after));
+  CHECK(err.find("used after the solver changed") != std::string::npos);
+
+  // -- reset() turns it off
+  s.reset();
+  for (Expr e : all)
+    CHECK(s.add(e));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  out.clear();
+  CHECK(s.interpolants({{a1, a2}}, out) == "interpolants are not turned on");
+
+  // -- none after sat, after unknown (a time limit), after a check with
+  // -- assumptions, nor after a change
+  s.reset();
+  CHECK(s.enable_interpolants());
+  CHECK(s.add(a1));
+  REQUIRE(s.check() == SolverResult::SAT);
+  CHECK(s.interpolants({{a1}}, out) == notUnsat);
+  s.reset();
+  CHECK(s.enable_interpolants());
+  Expr w = env.bvc("w", 64);
+  CHECK(s.add(factors(
+      env, w, bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac))));
+  s.set_timeout(1);
+  REQUIRE(s.check() == SolverResult::UNKNOWN);
+  CHECK(s.interpolants({{}}, out) == notUnsat);
+  s.set_timeout(0);
+  s.reset();
+  CHECK(s.enable_interpolants());
+  Expr p = env.boolc("p");
+  CHECK(s.add(a1));
+  CHECK(s.add(mk<IMPL>(p, a2)));
+  CHECK(s.add(b1));
+  CHECK(s.add(b2));
+  ExprVector as{p};
+  REQUIRE(s.check_with_assumptions(lits(as)) == SolverResult::UNSAT);
+  CHECK(s.interpolants({{a1}}, out) == "the last check had assumptions");
+  REQUIRE(s.check() == SolverResult::SAT);
+  CHECK(s.add(p));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  CHECK(s.add(mk<TRUE>(env.efac)));
+  CHECK(s.interpolants({{a1}}, out) == notUnsat);
+  CHECK(out.empty());
+
+  // -- Bitwuzla refuses: an array lemma that mixes A and B (the probe)
+  s.reset();
+  CHECK(s.enable_interpolants());
+  Expr mem = env.arrc("m", 8, 8), mem2 = env.arrc("m2", 8, 8);
+  Expr q = env.bvc("q", 8), v = env.bvc("v", 8);
+  Expr c1 = mk<EQ>(mem2, op::array::store(mem, x, v)),
+       c2 = mk<BUGT>(v, env.num(0x10, 8)), c3 = mk<EQ>(q, x),
+       c4 = mk<BULT>(op::array::select(mem2, q), env.num(5, 8));
+  for (Expr e : {c1, c2, c3, c4})
+    CHECK(s.add(e));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  std::string why = s.interpolants({{c1, c2}}, out);
+  CHECK(why.rfind("Bitwuzla gives no interpolants: ", 0) == 0);
+  CHECK(why.find("not supported") != std::string::npos);
+  CHECK(out.empty());
+}
+
+TEST_CASE("bitwuzla.decoded terms agree with z3") {
+  // -- plan 3.4, criterion C2: BITWUZLA_FUZZ_N random formulas, encoded and
+  // -- decoded back. Each one without a binder is read back, identical or
+  // -- equivalent for Z3; those with a lambda or quantifier are refused.
+  Env env;
+  EZ3 z3(env.efac);
+  RandomFormulas gen(env, envOr("BITWUZLA_FUZZ_SEED", 1) + 34);
+  const unsigned n = envOr("BITWUZLA_FUZZ_N", 300);
+  unsigned same = 0, equivalent = 0, different = 0, undecided = 0,
+           not_encoded = 0, refused = 0, refused_plain = 0;
+  for (unsigned i = 0; i < n; ++i) {
+    Expr f = gen.formula();
+    bz::Term t;
+    try {
+      t = env.m.encode_term(f);
+    } catch (UnsupportedExpr &) {
+      ++not_encoded;
+      continue;
+    }
+    std::string why;
+    Expr d = env.m.decode_term(t, env.efac, why);
+    bool binder = anySubterm(f, [](Expr x) {
+      return isOpX<LAMBDA>(x) || isOpX<FORALL>(x) || isOpX<EXISTS>(x);
+    });
+    if (!d) {
+      CHECK(!why.empty());
+      ++refused;
+      if (!binder) {
+        ++refused_plain;
+        MESSAGE("not read back: " << why << "\n  " << *f);
+      }
+      continue;
+    }
+    CHECK_MESSAGE(!binder, "read back with a binder: " << *f);
+    if (d == f) {
+      ++same;
+      continue;
+    }
+    SolverResult r = z3Check(z3, {mk<NEG>(mk<IFF>(f, d))});
+    if (r == SolverResult::UNSAT)
+      ++equivalent;
+    else if (r == SolverResult::SAT) {
+      ++different;
+      MESSAGE("different:\n  " << *f << "\n  " << *d);
+    } else
+      ++undecided;
+  }
+  MESSAGE(n << " formulas: " << same << " read back identical, "
+            << equivalent << " equivalent, " << different << " different, "
+            << undecided << " undecided; " << refused << " refused ("
+            << refused_plain << " without a binder), " << not_encoded
+            << " not encoded");
+  CHECK(different == 0);
+  CHECK(refused_plain == 0);
+  // -- not vacuous: the generator puts a lambda or quantifier in about 60%
+  // -- of its formulas (refused by design), so about 40% are read back
+  CHECK(same + equivalent >= n / 4);
+}
+
+TEST_CASE("bitwuzla.decoder on Bitwuzla's own kinds") {
+  // -- plan 3.4, review finding 4: kinds the encoder never makes, but that
+  // -- Bitwuzla's own terms may hold, built directly with the TermManager.
+  // -- Each read back must mean the term (Bitwuzla: (distinct t (encode d))
+  // -- unsat) and its hand-written reading (Z3: equal), so Z3 must take it
+  // -- (finding 2: no BREPEAT, BROTATE or extension by 0 may come back).
+  Env env;
+  EZ3 z3(env.efac);
+  using bz::Kind;
+  Expr x = env.bvc("dx", 8), y = env.bvc("dy", 8);
+  bz::Term tx = env.m.encode_term(x), ty = env.m.encode_term(y);
+  auto ok = [&](const bz::Term &t, Kind k, Expr ref) {
+    CHECK_MESSAGE(t.kind() == k, t.str() << " was built as another kind");
+    std::string why;
+    Expr d = env.m.decode_term(t, env.efac, why);
+    REQUIRE_MESSAGE(d, t.str() << ": " << why);
+    bz::Bitwuzla s(env.tm);
+    s.assert_formula(env.tm.mk_term(Kind::DISTINCT, {t, env.m.encode_term(d)}));
+    CHECK_MESSAGE(s.check_sat() == bz::Result::UNSAT,
+                  t.str() << " read back as " << *d);
+    Expr same = bind::isBoolConst(ref) || isOpX<TRUE>(ref) ||
+                        isOpX<FALSE>(ref) || isOpX<NEG>(ref) ||
+                        isOpX<EQ>(ref) || isOpX<AND>(ref) ||
+                        isOpX<IMPL>(ref)
+                    ? mk<IFF>(d, ref)
+                    : mk<EQ>(d, ref);
+    CHECK_MESSAGE(z3Check(z3, {mk<NEG>(same)}) == SolverResult::UNSAT,
+                  t.str() << " read back as " << *d << ", not " << *ref);
+  };
+  Expr one = env.num(1, 8);
+  // -- (mutation testing of plan 3.4: an implication read with its
+  // -- operands swapped went unseen)
+  Expr p = env.boolc("dp"), q = env.boolc("dq");
+  ok(env.tm.mk_term(Kind::IMPLIES,
+                    {env.m.encode_term(p), env.m.encode_term(q)}),
+     Kind::IMPLIES, mk<IMPL>(p, q));
+  ok(env.tm.mk_term(Kind::BV_INC, {tx}), Kind::BV_INC, mk<BADD>(x, one));
+  ok(env.tm.mk_term(Kind::BV_DEC, {tx}), Kind::BV_DEC, mk<BSUB>(x, one));
+  ok(env.tm.mk_term(Kind::BV_COMP, {tx, ty}), Kind::BV_COMP,
+     mk<ITE>(mk<EQ>(x, y), env.num(1, 1), env.num(0, 1)));
+  ok(env.tm.mk_term(Kind::BV_REPEAT, {tx}, {3}), Kind::BV_REPEAT,
+     mk<BCONCAT>(x, mk<BCONCAT>(x, x)));
+  ok(env.tm.mk_term(Kind::BV_REPEAT, {tx}, {1}), Kind::BV_REPEAT, x);
+  // -- left by 3: the low 5 bits on top; right by 3: the low 3 bits on top
+  Expr rol3 = mk<BCONCAT>(bv::extract(4, 0, x), bv::extract(7, 5, x));
+  Expr ror3 = mk<BCONCAT>(bv::extract(2, 0, x), bv::extract(7, 3, x));
+  ok(env.tm.mk_term(Kind::BV_ROLI, {tx}, {3}), Kind::BV_ROLI, rol3);
+  ok(env.tm.mk_term(Kind::BV_RORI, {tx}, {3}), Kind::BV_RORI, ror3);
+  ok(env.tm.mk_term(Kind::BV_RORI, {tx}, {11}), Kind::BV_RORI, ror3);
+  ok(env.tm.mk_term(Kind::BV_ROLI, {tx}, {5}), Kind::BV_ROLI, ror3);
+  // -- (mutation testing: without the index taken modulo the width, a
+  // -- right rotation on a power-of-two width still comes out right, so
+  // -- also left by 13 = left by 5, and right by 9 on 6 bits = right by 3)
+  ok(env.tm.mk_term(Kind::BV_ROLI, {tx}, {13}), Kind::BV_ROLI, ror3);
+  Expr x6 = env.bvc("dx6", 6);
+  ok(env.tm.mk_term(Kind::BV_RORI, {env.m.encode_term(x6)}, {9}), Kind::BV_RORI,
+     mk<BCONCAT>(bv::extract(2, 0, x6), bv::extract(5, 3, x6)));
+  ok(env.tm.mk_term(Kind::BV_ROLI, {tx}, {0}), Kind::BV_ROLI, x);
+  ok(env.tm.mk_term(Kind::BV_RORI, {tx}, {8}), Kind::BV_RORI, x);
+  ok(env.tm.mk_term(Kind::BV_ZERO_EXTEND, {tx}, {0}), Kind::BV_ZERO_EXTEND, x);
+  ok(env.tm.mk_term(Kind::BV_SIGN_EXTEND, {tx}, {0}), Kind::BV_SIGN_EXTEND, x);
+  // -- (mutation testing: and read back as the operand itself; Z3 takes an
+  // -- extension to the same width, so ok() alone did not see one)
+  for (Kind k : {Kind::BV_ZERO_EXTEND, Kind::BV_SIGN_EXTEND}) {
+    std::string why;
+    CHECK(env.m.decode_term(env.tm.mk_term(k, {tx}, {0}), env.efac, why) == x);
+  }
+  ok(env.tm.mk_term(Kind::BV_SIGN_EXTEND, {tx}, {4}), Kind::BV_SIGN_EXTEND,
+     bv::sext(x, 12));
+  ok(env.tm.mk_term(Kind::BV_ZERO_EXTEND, {tx}, {4}), Kind::BV_ZERO_EXTEND,
+     bv::zext(x, 12));
+  ok(env.tm.mk_term(Kind::BV_EXTRACT, {tx}, {6, 2}), Kind::BV_EXTRACT,
+     bv::extract(6, 2, x));
+  // -- unsigned add overflows iff the 9-bit sum has its top bit set
+  Expr sum9 = mk<BADD>(bv::zext(x, 9), bv::zext(y, 9));
+  ok(env.tm.mk_term(Kind::BV_UADD_OVERFLOW, {tx, ty}), Kind::BV_UADD_OVERFLOW,
+     mk<EQ>(bv::extract(8, 8, sum9), env.num(1, 1)));
+  ok(env.tm.mk_true(), Kind::VALUE, mk<TRUE>(env.efac));
+  ok(env.tm.mk_bv_value_uint64(env.tm.mk_bv_sort(8), 5), Kind::VALUE,
+     env.num(5, 8));
+
+  // -- refused, each with a reason
+  auto refused = [&](const bz::Term &t, const std::string &reason) {
+    std::string why;
+    Expr d = env.m.decode_term(t, env.efac, why);
+    CHECK_MESSAGE(!d, t.str() << " read back as " << *d);
+    CHECK_MESSAGE(why.find(reason) != std::string::npos,
+                  t.str() << ": " << why);
+  };
+  bz::Sort bv8 = env.tm.mk_bv_sort(8);
+  refused(env.tm.mk_const(bv8, "foreign"), "did not make");
+  bz::Term v = env.tm.mk_var(bv8, "v");
+  refused(v, "a term of kind VARIABLE");
+  // -- (mutation testing: each binder refused for itself, not when its
+  // -- bound variable is reached)
+  refused(env.tm.mk_term(Kind::LAMBDA, {v, v}), "a term of kind LAMBDA");
+  refused(env.tm.mk_term(Kind::APPLY,
+                         {env.tm.mk_term(Kind::LAMBDA, {v, v}), tx}),
+          "a term of kind APPLY");
+  bz::Term vEq = env.tm.mk_term(Kind::EQUAL, {v, tx});
+  refused(env.tm.mk_term(Kind::FORALL, {v, vEq}), "a term of kind FORALL");
+  refused(env.tm.mk_term(Kind::EXISTS, {v, vEq}), "a term of kind EXISTS");
+  refused(env.tm.mk_fp_pos_zero(env.tm.mk_fp_sort(5, 11)), "a value of sort");
+  refused(env.tm.mk_term(Kind::BV_ROL, {tx, ty}), "a term of kind");
+}
+
+TEST_CASE("bitwuzla.engine's checks of interpolants") {
+  // -- plan 3.4, review findings 1 and 3: SolverBmcEngine's
+  // -- blockIncrements() and confirmInterpolants(), which interpolants()
+  // -- runs before giving a sequence, on sequences made by hand, right and
+  // -- wrong (the engine itself needs a program to run)
+  Env env;
+  Expr x = env.bvc("ex", 8), y = env.bvc("ey", 8), z = env.bvc("ez", 8);
+  Expr one = env.num(1, 8);
+  // -- x = 1, y = x + 1, z = y + 1, z = 5: unsat, since z = 3
+  Expr f0 = mk<EQ>(x, one), f1 = mk<EQ>(y, mk<BADD>(x, one)),
+       f2 = mk<EQ>(z, mk<BADD>(y, one)), f3 = mk<EQ>(z, env.num(5, 8));
+  ExprVector side{f0, f1, f2, f3};
+  using Incs = std::vector<ExprVector>;
+
+  SUBCASE("block increments") {
+    Incs incs;
+    CHECK(SolverBmcEngine::blockIncrements({1, 2, 4}, side, incs) == "");
+    CHECK(incs == Incs{{f0}, {f1}, {f2, f3}});
+    // -- what comes after the last end joins the last block
+    CHECK(SolverBmcEngine::blockIncrements({1, 2}, side, incs) == "");
+    CHECK(incs == Incs{{f0}, {f1, f2, f3}});
+    // -- an Expr in two blocks counts in its first; a block may add nothing
+    CHECK(SolverBmcEngine::blockIncrements({2, 2, 4}, {f0, f1, f0, f2},
+                                           incs) == "");
+    CHECK(incs == Incs{{f0, f1}, {}, {f2}});
+    // -- the side shrank (a branch on a constant clears it): refused, and
+    // -- incs unchanged
+    Incs before = incs;
+    for (const std::vector<size_t> &bad :
+         {std::vector<size_t>{2, 1, 4}, {1, 5}, {5}, {}}) {
+      std::string why = SolverBmcEngine::blockIncrements(bad, side, incs);
+      CHECK_FALSE(why.empty());
+      CHECK(incs == before);
+    }
+    CHECK(SolverBmcEngine::blockIncrements({2, 1, 4}, side, incs)
+              .find("shrank") != std::string::npos);
+  }
+
+  SUBCASE("confirmation") {
+    Incs incs{{f0}, {f1}, {f2, f3}};
+    auto confirm = [&](const ExprVector &itps,
+                       SolverKind k = SolverKind::BITWUZLA) {
+      std::string why;
+      std::string err = stderrOf([&] {
+        why = SolverBmcEngine::confirmInterpolants(incs, itps, k, 10000,
+                                                   env.efac);
+      });
+      // -- a wrong sequence is an error in the log, a refusal is not
+      bool wrong = why.find("answered sat") != std::string::npos ||
+                   why.find("not in both sides") != std::string::npos;
+      CHECK_MESSAGE(wrong == (err.find("rror") != std::string::npos),
+                    why << " / " << err);
+      return why;
+    };
+    Expr i0 = mk<EQ>(x, one), i1 = mk<EQ>(y, env.num(2, 8));
+    CHECK(confirm({i0, i1}) == "");
+    // -- (weaker but still interpolants)
+    CHECK(confirm({mk<BULE>(x, one), mk<BULE>(y, env.num(2, 8))}) == "");
+    // -- wrong at the start, in the middle, at the end
+    CHECK(confirm({mk<EQ>(x, env.num(2, 8)), i1}) ==
+          "confirming increment 0 answered sat");
+    CHECK(confirm({i0, mk<EQ>(y, env.num(3, 8))}) ==
+          "confirming increment 1 answered sat");
+    CHECK(confirm({i0, mk<TRUE>(env.efac)}) ==
+          "confirming increment 2 answered sat");
+    // -- constants: B's alone (y is first used in increment 1), A's alone
+    // -- (x is last used in increment 1), and one in neither
+    CHECK(confirm({mk<AND>(i0, mk<EQ>(y, env.num(2, 8))), i1}) ==
+          "interpolant 0 uses a constant that is not in both sides");
+    CHECK(confirm({i0, mk<AND>(i1, mk<EQ>(x, one))}) ==
+          "interpolant 1 uses a constant that is not in both sides");
+    CHECK(confirm({i0, mk<AND>(i1, mk<EQ>(env.bvc("ew", 8), one))}) ==
+          "interpolant 1 uses a constant that is not in both sides");
+    // -- the wrong number (one too few, one too many), and a solver kind
+    // -- with no fresh solver
+    CHECK(confirm({i0}) == "the solver gave 1 interpolants for 3 increments");
+    CHECK(confirm({i0, i1, mk<FALSE>(env.efac)}) ==
+          "the solver gave 3 interpolants for 3 increments");
+    CHECK(confirm({i0, i1}, SolverKind::Z3) ==
+          "this solver cannot confirm interpolants");
+    // -- a link that runs out of its limit is not confirmed (mutation
+    // -- testing: unknown was taken as confirmed): a * b = 2^63 - 25, a prime,
+    // -- with 1 < a, b < 2^32, has no solution, and no solver shows it in
+    // -- 1 ms
+    Expr a = env.bvc("ea", 64), b = env.bvc("eb", 64);
+    Expr big = env.num(1L << 32, 64);
+    Incs hard{{mk<EQ>(mk<BMUL>(a, b), env.num(9223372036854775783L, 64)),
+               mk<BUGT>(a, env.num(1, 64)), mk<BUGT>(b, env.num(1, 64)),
+               mk<BULT>(a, big), mk<BULT>(b, big)}};
+    CHECK(SolverBmcEngine::confirmInterpolants(hard, {}, SolverKind::BITWUZLA,
+                                               1, env.efac) ==
+          "confirming increment 0 answered unknown");
+  }
+
+  SUBCASE("Z3's check (--horn-bmc-check-itp)") {
+    // -- mutation testing of plan 3.4: the check the scripts trust, on
+    // -- sequences made by hand
+    Incs incs{{f0}, {f1}, {f2, f3}};
+    auto z3check = [&](const ExprVector &itps, unsigned ms = 10000) {
+      return SolverBmcEngine::checkInterpolantsWithZ3(incs, itps, ms, env.efac);
+    };
+    Expr i0 = mk<EQ>(x, one), i1 = mk<EQ>(y, env.num(2, 8));
+    CHECK(z3check({i0, i1}) == "OK");
+    CHECK(z3check({i0}) == "BAD 0 1 interpolants for 3 increments");
+    // -- each property: not implied by A, consistent with B, over a constant
+    // -- of A alone, of B alone, and of neither
+    CHECK(z3check({mk<EQ>(x, env.num(2, 8)), i1}) == "BAD 0 A does not imply it");
+    CHECK(z3check({mk<OR>(i0, mk<EQ>(x, env.num(3, 8))), i1}) ==
+          "BAD 0 it is consistent with B");
+    CHECK(z3check({i0, mk<AND>(i1, mk<EQ>(x, one))}) ==
+          "BAD 1 not over shared constants");
+    CHECK(z3check({mk<AND>(i0, mk<EQ>(y, env.num(2, 8))), i1}) ==
+          "BAD 0 not over shared constants");
+    CHECK(z3check({i0, mk<AND>(i1, mk<EQ>(env.bvc("ew", 8), one))}) ==
+          "BAD 1 not over shared constants");
+    // -- each I_j an interpolant of its own partition, but I_0 & F_1 does
+    // -- not imply I_1: x = 7 is allowed by I_0 and gives y = 8
+    CHECK(z3check({mk<OR>(i0, mk<EQ>(x, env.num(7, 8))), i1}) ==
+          "BAD 1 not inductive");
+    // -- a check that runs out: UNKNOWN. A says a * b = 2^63 - 25 (a
+    // -- prime), B that 1 < a, b < 2^32: I = A is an interpolant, but no
+    // -- solver shows I & B unsat in 1 ms
+    Expr a = env.bvc("ea", 64), b = env.bvc("eb", 64);
+    Expr big = env.num(1L << 32, 64);
+    Expr P = mk<EQ>(mk<BMUL>(a, b), env.num(9223372036854775783L, 64));
+    incs = {{P},
+            {mk<BUGT>(a, env.num(1, 64)), mk<BUGT>(b, env.num(1, 64)),
+             mk<BULT>(a, big), mk<BULT>(b, big)}};
+    CHECK(z3check({P}, 1) == "UNKNOWN 0 it is consistent with B");
+  }
+
+  SUBCASE("printing") {
+    // -- a small DAG that is large as a tree: with a small cap the
+    // -- placeholder, with a large one the whole of it (mutation testing of
+    // -- plan 3.4: the guard counted the DAG)
+    Expr e = x;
+    for (int i = 0; i < 10; ++i)
+      e = mk<BADD>(e, e);
+    // -- its size as a tree, counted here by recursion
+    std::function<size_t(ENode *)> tree = [&](ENode *n) {
+      size_t t = 1;
+      for (auto it = n->args_begin(), end = n->args_end(); it != end; ++it)
+        t += tree(*it);
+      return t;
+    };
+    size_t T = tree(e.get());
+    REQUIRE(T > 2048);
+    REQUIRE(dagSize(e) < 100);
+    auto print = [&](size_t cap) {
+      std::unordered_map<ENode *, size_t> size;
+      std::string out;
+      llvm::raw_string_ostream os(out);
+      SolverBmcEngine::printBounded(os, e, cap, size);
+      os.flush();
+      return out;
+    };
+    CHECK(print(100) == "(not printed: " + std::to_string(dagSize(e)) +
+                            " nodes as a DAG, more than 100 as a tree)");
+    std::string all = print(T);
+    CHECK(all.find("not printed") == std::string::npos);
+    CHECK(all.size() > 1024);
+    std::unordered_map<ENode *, size_t> size;
+    CHECK(SolverBmcEngine::printsWithin(e, T, size));
+    size.clear();
+    CHECK_FALSE(SolverBmcEngine::printsWithin(e, T - 1, size));
+  }
+}
+
+TEST_CASE("bitwuzla.random interpolants agree with z3") {
+  // -- plan 3.4, criterion C2: BITWUZLA_FUZZ_N sets of assertions (the
+  // -- conjuncts of two random formulas). Those that are unsat are split at
+  // -- random into increments, in order, now and then with an empty one or
+  // -- with B empty. Every sequence given is accepted by Z3; a refusal has
+  // -- one of the allowed reasons.
+  Env env;
+  EZ3 z3(env.efac);
+  const unsigned seed = envOr("BITWUZLA_FUZZ_SEED", 1);
+  RandomFormulas gen(env, seed + 17);
+  std::mt19937 rng(seed + 18);
+  const unsigned n = envOr("BITWUZLA_FUZZ_N", 300);
+  // -- short checks: interpolation works on the SAT solver's proof, kept in
+  // -- memory, and is not stopped by the time limit
+  bitwuzla_solver_impl adapter;
+  adapter.set_timeout(envOr("BITWUZLA_FUZZ_ITP_MS", 1000));
+  Solver &s = adapter;
+  unsigned unsat = 0, given = 0, bad = 0, undecided = 0, bv_only = 0,
+           bv_only_given = 0, with_empty = 0, with_false = 0,
+           unreadable_bv_only = 0;
+  std::map<std::string, unsigned> refusals;
+  for (unsigned i = 0; i < n; ++i) {
+    ExprVector as;
+    for (int k = 0; k < 2; ++k) {
+      Expr f = gen.formula();
+      if (isOpX<AND>(f))
+        as.insert(as.end(), f->args_begin(), f->args_end());
+      else
+        as.push_back(f);
+    }
+    s.reset();
+    CHECK(s.enable_interpolants());
+    for (Expr a : as)
+      s.add(a);
+    if (s.check() != SolverResult::UNSAT)
+      continue;
+    ++unsat;
+    // -- increments in order: a cut after each assertion with probability
+    // -- 1/2, an empty increment now and then; the last assertions are B,
+    // -- unless (1 in 8) the parts take them all
+    std::vector<ExprVector> parts(1);
+    bool all_in_a = uniformBelow(rng, 8) == 0;
+    size_t last = all_in_a ? as.size() : as.size() - 1;
+    for (size_t k = 0; k < last; ++k) {
+      parts.back().push_back(as[k]);
+      if (k + 1 < last && uniformBelow(rng, 2) == 0)
+        parts.emplace_back();
+      if (uniformBelow(rng, 10) == 0)
+        parts.emplace_back();
+    }
+    // -- (an empty part inserted where no cut follows takes the next
+    // -- assertion, so count those that stay empty)
+    with_empty += std::count_if(parts.begin(), parts.end(),
+                                [](const ExprVector &p) { return p.empty(); });
+    with_false += all_in_a;
+    bool pure = std::all_of(as.begin(), as.end(), bitVectorOnly);
+    bv_only += pure;
+    ExprVector itps;
+    std::string why = s.interpolants(parts, itps);
+    if (!why.empty()) {
+      bool allowed = why.rfind("Bitwuzla gives no interpolants: ", 0) == 0 ||
+                     why.rfind("an interpolant has a term SeaHorn cannot "
+                               "read: ",
+                               0) == 0;
+      CHECK_MESSAGE(allowed, why);
+      CHECK(itps.empty());
+      // -- a bit-vector-only set has nothing the decoder may refuse
+      if (pure && why.rfind("an interpolant has a term SeaHorn cannot", 0) == 0)
+        ++unreadable_bv_only;
+      ++refusals[why.substr(0, std::min(why.size(), size_t(90)))];
+      continue;
+    }
+    ++given;
+    bv_only_given += pure;
+    std::string v = z3OnInterpolants(z3, as, parts, itps);
+    if (v.rfind("bad", 0) == 0) {
+      ++bad;
+      std::string text;
+      for (Expr a : as)
+        text += "\n  " + boost::lexical_cast<std::string>(*a);
+      MESSAGE(v << text);
+    } else if (!v.empty())
+      ++undecided;
+  }
+  std::string reasons;
+  for (auto &[r, c] : refusals)
+    reasons += "\n  " + std::to_string(c) + " x " + r;
+  MESSAGE(n << " sets: " << unsat << " unsat; " << given
+            << " sequences given (" << bv_only_given << " of " << bv_only
+            << " bit-vector-only sets), " << bad << " bad, " << undecided
+            << " undecided by z3; " << with_empty
+            << " empty increments, " << with_false << " sets all in A; "
+            << unreadable_bv_only
+            << " unreadable in bit-vector-only sets; refusals:" << reasons);
+  CHECK(bad == 0);
+  CHECK(unreadable_bv_only == 0);
+  CHECK(given > 0);
+  CHECK(2 * bv_only_given >= bv_only);
+}
+
 TEST_CASE("bitwuzla.set_timeout on ground checks") {
   // -- plan 2.2, criteria T1 and T2, for the Bitwuzla and the Z3 adapter
   Env env;
@@ -5714,13 +6396,12 @@ TEST_CASE("bitwuzla.engine option settings are checked") {
         // -- modes: not in the list, wrong case, not compiled in
         "bv-solver=bitblaster", "bv-solver=PROP", "sat-solver=kissat",
         "sat-solver=cms", "sat-solver=gimsatul", "prop-path-sel=1",
-        // -- the 14 options the adapter keeps for itself
+        // -- the 8 options the adapter keeps for itself (plan 3.4 gave the
+        // -- interpolant options that change no output to the user)
         "produce-models=0", "produce-models=1", "produce-unsat-assumptions=1",
         "produce-unsat-cores=1", "time-limit-per=1000",
-        "produce-interpolants=1", "interpolants-algo=pudlak",
-        "interpolants-lift=0", "interpolants-subst=1", "interpolants-simp=1",
-        "interpolants-stats=1", "interpolants-print-stats=1",
-        "check-interpolant=1", "write-aiger=f.aig", "write-cnf=f.cnf"})
+        "produce-interpolants=1", "interpolants-print-stats=1",
+        "write-aiger=f.aig", "write-cnf=f.cnf"})
     refused(bad);
 
   // -- accepted, also at the edges of each range
@@ -5755,7 +6436,15 @@ TEST_CASE("bitwuzla.engine option settings are checked") {
                            "pp-elim-bvudiv=1",
                            "abstraction-bvmul=0",
                            "log-level=0",
-                           "dbg-rw-node-thresh=10"})
+                           "dbg-rw-node-thresh=10",
+                           "interpolants-algo=pudlak",
+                           "interpolants-lift=0",
+                           "interpolants-subst=1",
+                           "interpolants-simp=1",
+                           "check-interpolant=1",
+                           // -- (it only computes statistics; printing them
+                           // -- is interpolants-print-stats)
+                           "interpolants-stats=1"})
     accepted(good);
 
   // -- the values set are the values asked for
@@ -5775,6 +6464,10 @@ TEST_CASE("bitwuzla.engine option settings are checked") {
           std::string::npos);
     CHECK(setBitwuzlaOption(o, "T=100").find("--horn-bmc-solver-timeout") !=
           std::string::npos);
+    CHECK(setBitwuzlaOption(o, "produce-interpolants=1")
+              .find("the adapter sets it") != std::string::npos);
+    CHECK(setBitwuzlaOption(o, "interpolants-print-stats=1")
+              .find("standard output") != std::string::npos);
   }
   // -- a refused setting leaves the options as they were
   {

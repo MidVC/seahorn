@@ -636,7 +636,10 @@ Term marshal_bitwuzla::encode_term(Expr root) {
           continue;
         }
         if (isLeaf(e)) {
-          remember(e, mkLeaf(e));
+          Encoded leaf = mkLeaf(e);
+          if (leaf.term.is_const())
+            m_consts.emplace(leaf.term, e);
+          remember(e, leaf);
           todo.pop_back();
           continue;
         }
@@ -722,6 +725,279 @@ Expr decode_bitwuzla_value(const Term &v, ExprFactory &efac) {
     return bv::bvnum(expr::mpz_class(v.value<std::string>(10)), s.bv_size(),
                      efac);
   return Expr();
+}
+
+/// The Expr of a term whose children are decoded to \p a (decode_term()).
+/// Returns a null Expr and sets \p why for a kind it does not read.
+static Expr decodeNode(const Term &t, const std::vector<Expr> &a,
+                       ExprFactory &efac, std::string &why) {
+  size_t n = a.size();
+  auto arity = [&](size_t k) {
+    if (n == k)
+      return true;
+    why = "a " + std::string(std::to_string(t.kind())) + " with " +
+          std::to_string(n) + " arguments";
+    return false;
+  };
+  auto nary = [&](auto op) -> Expr {
+    using Op = decltype(op);
+    if (n < 2) {
+      why = "an n-ary " + std::string(std::to_string(t.kind())) +
+            " with fewer than two arguments";
+      return Expr();
+    }
+    return mknary<Op>(a.begin(), a.end());
+  };
+  // -- the numeral 1 of width w
+  auto one = [&](unsigned w) { return bv::bvnum(mpz_class(1ul), w, efac); };
+  switch (t.kind()) {
+  case Kind::NOT:
+    return arity(1) ? mk<NEG>(a[0]) : Expr();
+  case Kind::AND:
+    return nary(AND());
+  case Kind::OR:
+    return nary(OR());
+  case Kind::XOR:
+    return nary(XOR());
+  case Kind::IMPLIES:
+    return arity(2) ? mk<IMPL>(a[0], a[1]) : Expr();
+  case Kind::ITE:
+    return arity(3) ? mk<ITE>(a[0], a[1], a[2]) : Expr();
+  // -- (binary, as the encoder makes them: Bitwuzla keeps EQUAL binary, and
+  // -- IFF is EQUAL of Bools in its terms, so it never comes back)
+  case Kind::EQUAL:
+    return arity(2) ? mk<EQ>(a[0], a[1]) : Expr();
+  case Kind::DISTINCT:
+    return arity(2) ? mk<NEQ>(a[0], a[1]) : Expr();
+  case Kind::ARRAY_SELECT:
+    return arity(2) ? op::array::select(a[0], a[1]) : Expr();
+  case Kind::ARRAY_STORE:
+    return arity(3) ? op::array::store(a[0], a[1], a[2]) : Expr();
+  case Kind::CONST_ARRAY: {
+    Sort index = t.sort().array_index();
+    if (!arity(1))
+      return Expr();
+    if (!index.is_bv()) {
+      why = "a constant array whose index is not a bit-vector";
+      return Expr();
+    }
+    return op::array::constArray(bv::bvsort(index.bv_size(), efac), a[0]);
+  }
+  case Kind::BV_NOT:
+    return arity(1) ? mk<BNOT>(a[0]) : Expr();
+  case Kind::BV_NEG:
+    return arity(1) ? mk<BNEG>(a[0]) : Expr();
+  case Kind::BV_REDAND:
+    return arity(1) ? mk<BREDAND>(a[0]) : Expr();
+  case Kind::BV_REDOR:
+    return arity(1) ? mk<BREDOR>(a[0]) : Expr();
+  case Kind::BV_INC:
+    return arity(1) ? mk<BADD>(a[0], one(t.sort().bv_size())) : Expr();
+  case Kind::BV_DEC:
+    return arity(1) ? mk<BSUB>(a[0], one(t.sort().bv_size())) : Expr();
+  case Kind::BV_AND:
+    return nary(BAND());
+  case Kind::BV_OR:
+    return nary(BOR());
+  case Kind::BV_XOR:
+    return nary(BXOR());
+  case Kind::BV_ADD:
+    return nary(BADD());
+  case Kind::BV_MUL:
+    return nary(BMUL());
+  case Kind::BV_CONCAT:
+    return nary(BCONCAT());
+  case Kind::BV_NAND:
+    return arity(2) ? mk<BNAND>(a[0], a[1]) : Expr();
+  case Kind::BV_NOR:
+    return arity(2) ? mk<BNOR>(a[0], a[1]) : Expr();
+  case Kind::BV_XNOR:
+    return arity(2) ? mk<BXNOR>(a[0], a[1]) : Expr();
+  case Kind::BV_SUB:
+    return arity(2) ? mk<BSUB>(a[0], a[1]) : Expr();
+  case Kind::BV_UDIV:
+    return arity(2) ? mk<BUDIV>(a[0], a[1]) : Expr();
+  case Kind::BV_SDIV:
+    return arity(2) ? mk<BSDIV>(a[0], a[1]) : Expr();
+  case Kind::BV_UREM:
+    return arity(2) ? mk<BUREM>(a[0], a[1]) : Expr();
+  case Kind::BV_SREM:
+    return arity(2) ? mk<BSREM>(a[0], a[1]) : Expr();
+  case Kind::BV_SMOD:
+    return arity(2) ? mk<BSMOD>(a[0], a[1]) : Expr();
+  case Kind::BV_SHL:
+    return arity(2) ? mk<BSHL>(a[0], a[1]) : Expr();
+  case Kind::BV_SHR:
+    return arity(2) ? mk<BLSHR>(a[0], a[1]) : Expr();
+  case Kind::BV_ASHR:
+    return arity(2) ? mk<BASHR>(a[0], a[1]) : Expr();
+  case Kind::BV_ULT:
+    return arity(2) ? mk<BULT>(a[0], a[1]) : Expr();
+  case Kind::BV_ULE:
+    return arity(2) ? mk<BULE>(a[0], a[1]) : Expr();
+  case Kind::BV_UGT:
+    return arity(2) ? mk<BUGT>(a[0], a[1]) : Expr();
+  case Kind::BV_UGE:
+    return arity(2) ? mk<BUGE>(a[0], a[1]) : Expr();
+  case Kind::BV_SLT:
+    return arity(2) ? mk<BSLT>(a[0], a[1]) : Expr();
+  case Kind::BV_SLE:
+    return arity(2) ? mk<BSLE>(a[0], a[1]) : Expr();
+  case Kind::BV_SGT:
+    return arity(2) ? mk<BSGT>(a[0], a[1]) : Expr();
+  case Kind::BV_SGE:
+    return arity(2) ? mk<BSGE>(a[0], a[1]) : Expr();
+  case Kind::BV_COMP:
+    // -- #b1 if equal, else #b0
+    return arity(2) ? mk<ITE>(mk<EQ>(a[0], a[1]), one(1),
+                              bv::bvnum(mpz_class(0ul), 1, efac))
+                    : Expr();
+  case Kind::BV_UADD_OVERFLOW:
+    return arity(2) ? mk<NEG>(mk<UADD_NO_OVERFLOW>(a[0], a[1])) : Expr();
+  case Kind::BV_USUB_OVERFLOW:
+    return arity(2) ? mk<NEG>(mk<USUB_NO_UNDERFLOW>(a[0], a[1])) : Expr();
+  case Kind::BV_UMUL_OVERFLOW:
+    return arity(2) ? mk<NEG>(mk<UMUL_NO_OVERFLOW>(a[0], a[1])) : Expr();
+  // -- Bitwuzla's signed tests are out of range in either direction
+  case Kind::BV_SADD_OVERFLOW:
+    return arity(2) ? mk<NEG>(mk<AND>(mk<SADD_NO_OVERFLOW>(a[0], a[1]),
+                                      mk<SADD_NO_UNDERFLOW>(a[0], a[1])))
+                    : Expr();
+  case Kind::BV_SSUB_OVERFLOW:
+    return arity(2) ? mk<NEG>(mk<AND>(mk<SSUB_NO_OVERFLOW>(a[0], a[1]),
+                                      mk<SSUB_NO_UNDERFLOW>(a[0], a[1])))
+                    : Expr();
+  case Kind::BV_SMUL_OVERFLOW:
+    return arity(2) ? mk<NEG>(mk<AND>(mk<SMUL_NO_OVERFLOW>(a[0], a[1]),
+                                      mk<SMUL_NO_UNDERFLOW>(a[0], a[1])))
+                    : Expr();
+  case Kind::BV_EXTRACT: {
+    std::vector<uint64_t> ix = t.indices();
+    if (!arity(1))
+      return Expr();
+    return bv::extract(static_cast<unsigned>(ix.at(0)),
+                       static_cast<unsigned>(ix.at(1)), a[0]);
+  }
+  case Kind::BV_SIGN_EXTEND:
+  case Kind::BV_ZERO_EXTEND: {
+    // -- Bitwuzla gives the extension amount, SeaHorn the target width
+    if (!arity(1))
+      return Expr();
+    // -- (an extension by 0 is the argument, as the encoder makes it: SeaHorn
+    // -- and Z3's encoder take only a wider sort)
+    if (t.indices().at(0) == 0)
+      return a[0];
+    unsigned w = static_cast<unsigned>(t.sort().bv_size());
+    return t.kind() == Kind::BV_SIGN_EXTEND ? bv::sext(a[0], w)
+                                            : bv::zext(a[0], w);
+  }
+  // -- repeat and rotate by a constant are written with concat and extract:
+  // -- Z3's encoder (ExprToZ.def) has neither BREPEAT nor BROTATE_*
+  case Kind::BV_REPEAT: {
+    if (!arity(1))
+      return Expr();
+    uint64_t k = t.indices().at(0);
+    if (k == 0) {
+      why = "a repeat 0 times";
+      return Expr();
+    }
+    if (k == 1)
+      return a[0];
+    std::vector<Expr> copies(k, a[0]);
+    return mknary<BCONCAT>(copies.begin(), copies.end());
+  }
+  case Kind::BV_ROLI:
+  case Kind::BV_RORI: {
+    if (!arity(1))
+      return Expr();
+    unsigned w = static_cast<unsigned>(t.sort().bv_size());
+    unsigned k = static_cast<unsigned>(t.indices().at(0) % w);
+    // -- rotating right by k is rotating left by w - k
+    if (t.kind() == Kind::BV_RORI)
+      k = (w - k) % w;
+    if (k == 0)
+      return a[0];
+    // -- left by k: the low w-k bits on top of the high k bits
+    return mk<BCONCAT>(bv::extract(w - k - 1, 0, a[0]),
+                       bv::extract(w - 1, w - k, a[0]));
+  }
+  default:
+    why = std::string("a term of kind ") + std::to_string(t.kind());
+    return Expr();
+  }
+}
+
+Expr marshal_bitwuzla::decode_term(const Term &root, ExprFactory &efac,
+                                   std::string &why) const {
+  // -- an explicit stack, as in encode_term(), and a cache: interpolants
+  // -- share subterms
+  std::unordered_map<Term, Expr> done;
+  std::vector<std::pair<Term, bool>> todo{{root, false}};
+  try {
+    while (!todo.empty()) {
+      Term t = todo.back().first;
+      if (done.count(t)) {
+        todo.pop_back();
+        continue;
+      }
+      if (!todo.back().second) {
+        if (t.is_value()) {
+          Expr v = t.sort().is_bool() || t.sort().is_bv()
+                       ? decode_bitwuzla_value(t, efac)
+                       : Expr();
+          if (!v) {
+            why = "a value of sort " + t.sort().str();
+            return Expr();
+          }
+          done.emplace(t, v);
+          todo.pop_back();
+          continue;
+        }
+        if (t.is_const()) {
+          auto it = m_consts.find(t);
+          if (it == m_consts.end()) {
+            why = "a constant SeaHorn did not make: " + t.str();
+            return Expr();
+          }
+          done.emplace(t, it->second);
+          todo.pop_back();
+          continue;
+        }
+        switch (t.kind()) {
+        case Kind::VARIABLE:
+        case Kind::LAMBDA:
+        case Kind::FORALL:
+        case Kind::EXISTS:
+        case Kind::APPLY:
+          why = std::string("a term of kind ") + std::to_string(t.kind());
+          return Expr();
+        default:
+          break;
+        }
+        if (t.num_children() == 0) {
+          why = std::string("a leaf of kind ") + std::to_string(t.kind());
+          return Expr();
+        }
+        todo.back().second = true;
+        for (size_t i = 0, n = t.num_children(); i < n; ++i)
+          if (!done.count(t[i]))
+            todo.push_back({t[i], false});
+        continue;
+      }
+      todo.pop_back();
+      std::vector<Expr> args;
+      for (size_t i = 0, n = t.num_children(); i < n; ++i)
+        args.push_back(done.at(t[i]));
+      Expr e = decodeNode(t, args, efac, why);
+      if (!e)
+        return Expr();
+      done.emplace(t, e);
+    }
+  } catch (std::exception &ex) {
+    why = std::string("reading a term failed: ") + ex.what();
+    return Expr();
+  }
+  return done.at(root);
 }
 
 } // namespace solver

@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <limits>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -107,6 +109,28 @@ static llvm::cl::opt<unsigned> BmcCoreTimeout(
                    "with --horn-bmc-solver-timeout, the smaller limit applies. "
                    "A check that runs out gives no core; the answer stays. "
                    "0: no limit of its own"),
+    llvm::cl::init(60u), llvm::cl::Hidden);
+
+static llvm::cl::opt<std::string> BmcCheckItp(
+    "horn-bmc-check-itp",
+    llvm::cl::desc("Testing: with --log=bmc_itp and --horn-bmc-solver=smt-*, "
+                   "Z3 checks each interpolant on its full partition (A -> I, "
+                   "I & B unsat, and I before & increment -> I) and that it "
+                   "uses only constants of both sides, and a line is "
+                   "appended to FILE: 'ITP-OK N T ms' (interpolants; the time "
+                   "to get them), 'ITP-BAD J what' or 'ITP-UNKNOWN J what' "
+                   "(the first one found), or 'NO-ITP T ms' and the reason"),
+    llvm::cl::value_desc("FILE"), llvm::cl::init(""), llvm::cl::Hidden);
+
+static llvm::cl::opt<unsigned> BmcItpTimeout(
+    "horn-bmc-itp-timeout",
+    llvm::cl::desc("Time limit (sec) for each check that gives or confirms "
+                   "interpolants with --log=bmc_itp and "
+                   "--horn-bmc-solver=smt-* (the check with interpolants on, "
+                   "and each confirmation); with --horn-bmc-solver-timeout, "
+                   "the smaller limit applies. A check that runs out gives "
+                   "no interpolants; the answer stays. Bitwuzla does not look "
+                   "at it while it interpolates. 0: no limit of its own"),
     llvm::cl::init(60u), llvm::cl::Hidden);
 
 namespace {
@@ -471,6 +495,13 @@ public:
           printCore(core);
         });
 
+    // -- plan 3.4: Z3 has no interpolants, so this engine gives none
+    LOG("bmc_itp", if (!res) {
+      outs().flush();
+      WARN << "no interpolants: the z3 engine gives none (use "
+              "--horn-bmc-solver=smt-bw)";
+    });
+
     LOG("cex", {
       if (res) {
         errs() << "Analyzed Function:\n" << F << "\n";
@@ -507,32 +538,6 @@ public:
   /// memset.symbolic.unaligned.unsat.ll took over 3 GB in 5 s).
   static constexpr size_t MaxCorePrintNodes = 100000;
 
-  /// Whether e has at most cap nodes as a tree. Counts each DAG node once
-  /// (sizes saturate at cap + 1) and without recursion, so it takes time in
-  /// the DAG's size and no stack for deep chains.
-  static bool printsWithin(Expr e, size_t cap,
-                           std::unordered_map<ENode *, size_t> &size) {
-    std::vector<std::pair<ENode *, bool>> todo{{e.get(), false}};
-    while (!todo.empty()) {
-      auto [n, ready] = todo.back();
-      todo.pop_back();
-      if (size.count(n))
-        continue;
-      if (!ready) {
-        todo.push_back({n, true});
-        for (auto it = n->args_begin(), end = n->args_end(); it != end; ++it)
-          if (!size.count(*it))
-            todo.push_back({*it, false});
-        continue;
-      }
-      size_t s = 1;
-      for (auto it = n->args_begin(), end = n->args_end(); it != end; ++it)
-        s = std::min(cap + 1, s + size.at(*it));
-      size[n] = s;
-    }
-    return size.at(e.get()) <= cap;
-  }
-
   /// Prints a core for --log=bmc_core, one constraint per line between
   /// CORE BEGIN and CORE END (both engines). A constraint too large to print
   /// as a tree gets a "(not printed: ...)" line in its place (plan 3.3).
@@ -540,11 +545,8 @@ public:
     std::unordered_map<ENode *, size_t> size;
     errs() << "CORE BEGIN\n";
     for (auto c : core) {
-      if (printsWithin(c, MaxCorePrintNodes, size))
-        errs() << *c << "\n";
-      else
-        errs() << "(not printed: " << dagSize(c) << " nodes as a DAG, more than "
-               << MaxCorePrintNodes << " as a tree)\n";
+      SolverBmcEngine::printBounded(errs(), c, MaxCorePrintNodes, size);
+      errs() << "\n";
     }
     errs() << "CORE END\n";
   }
@@ -599,6 +601,65 @@ public:
         << " " << ms << " ms\n";
   }
 
+  /// --log=bmc_itp after the generic engine answered unsat (plan 3.4):
+  /// prints a sequence of interpolants, one per block boundary, between ITP
+  /// BEGIN and ITP END, or warns why there is none. The answer is flushed
+  /// first, as for cores. With --horn-bmc-check-itp, Z3 checks them.
+  void printInterpolants(SolverBmcEngine &bmc) {
+    outs().flush();
+    errs().flush();
+    std::vector<SolverBmcEngine::Interpolant> itps;
+    auto started = std::chrono::steady_clock::now();
+    uint64_t limit = static_cast<uint64_t>(BmcItpTimeout) * 1000;
+    std::string why = bmc.interpolants(
+        itps, static_cast<unsigned>(std::min<uint64_t>(
+                  limit, std::numeric_limits<unsigned>::max())));
+    long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - started)
+                  .count();
+    if (why.empty()) {
+      std::unordered_map<ENode *, size_t> size;
+      errs() << "ITP BEGIN\n";
+      for (const auto &i : itps) {
+        errs() << "after " << i.after->getParent()->getName() << "@";
+        // -- (an unnamed block prints as its number, e.g. %3)
+        if (i.after->hasName())
+          errs() << i.after->getName();
+        else
+          i.after->printAsOperand(errs(), false);
+        errs() << ": ";
+        SolverBmcEngine::printBounded(errs(), i.itp, MaxCorePrintNodes, size);
+        errs() << "\n";
+      }
+      errs() << "ITP END\n";
+      errs().flush();
+    } else {
+      WARN << "no interpolants: " << why;
+    }
+    if (BmcCheckItp.empty())
+      return;
+    std::error_code ec;
+    llvm::raw_fd_ostream log(BmcCheckItp, ec,
+                             llvm::sys::fs::OF_Append | llvm::sys::fs::OF_Text);
+    if (ec) {
+      ERR << "cannot open " << BmcCheckItp << ": " << ec.message();
+      return;
+    }
+    if (!why.empty()) {
+      log << "NO-ITP " << ms << " ms " << why << "\n";
+      return;
+    }
+    ExprVector is;
+    for (const auto &i : itps)
+      is.push_back(i.itp);
+    std::string v = SolverBmcEngine::checkInterpolantsWithZ3(
+        bmc.itpIncrements(), is, 60000, bmc.efac());
+    if (v == "OK")
+      log << "ITP-OK " << itps.size() << " " << ms << " ms\n";
+    else
+      log << "ITP-" << v << "\n";
+  }
+
   void runSolverBmcEngine(SolverBmcEngine &bmc, Function &F) {
 
     Stats::resume("BMC");
@@ -637,6 +698,8 @@ public:
 
     // -- a second check, with cores on: only if asked for (plan 3.3)
     LOG("bmc_core", if (res == SolverResult::UNSAT) printSolverCore(bmc));
+    // -- and one with interpolants on (plan 3.4)
+    LOG("bmc_itp", if (res == SolverResult::UNSAT) printInterpolants(bmc));
 
     LOG("cex", {
       if (res == SolverResult::SAT) {

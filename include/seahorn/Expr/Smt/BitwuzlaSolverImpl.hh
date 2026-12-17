@@ -47,6 +47,16 @@ namespace solver {
 /// if Bitwuzla's core is empty, names a term that was not asserted, or
 /// cannot be had). At any other time it logs an error and gives nothing.
 ///
+/// enable_interpolants() turns on interpolants until reset(): a new instance
+/// with PRODUCE_INTERPOLANTS and the assertions in their scopes. After a
+/// later plain check() that answers UNSAT, interpolants() asks Bitwuzla for
+/// a sequence and reads it back with marshal_bitwuzla::decode_term(): all of
+/// it, or none, with the reason (Bitwuzla refuses, a term it cannot read,
+/// any other time). Increments that leave A empty get true, those that leave
+/// B empty get false, and an empty one in between repeats the interpolant
+/// before it, so Bitwuzla never gets an empty increment. Bitwuzla does not
+/// look at the deadline while it interpolates.
+///
 /// to_smt_lib() prints the assertions as they were added (see
 /// BitwuzlaSmtLib.hh), never Bitwuzla's preprocessed formula. With an
 /// assertion it could not encode, it prints only a comment saying so.
@@ -118,6 +128,12 @@ public:
   /// first check with assumptions. Ends the life of models and cores.
   /// Returns true.
   bool enable_assertion_cores() override;
+  /// Turns on interpolants until reset() (see above). Ends the life of
+  /// models and cores. Returns true.
+  bool enable_interpolants() override;
+  /// The interpolants of the last check; see above and Solver.hh
+  std::string interpolants(const std::vector<expr::ExprVector> &parts,
+                           expr::ExprVector &out) override;
 
   void push() override;
   void pop() override;
@@ -179,8 +195,13 @@ private:
   /// Bitwuzla instance with the assertions in their scopes (see
   /// BitwuzlaSolverImpl.cc)
   void enableCores();
+  /// A new Bitwuzla instance with m_options and the assertions in their
+  /// scopes, after turning on \p what (for the messages if it fails)
+  void rebuild(const char *what);
   /// PRODUCE_UNSAT_ASSUMPTIONS is on
   bool m_cores = false;
+  /// PRODUCE_INTERPOLANTS is on (enable_interpolants() since the last reset)
+  bool m_interpolants = false;
   /// enable_assertion_cores() was called since the last reset()
   bool m_assertion_cores = false;
   /// Appends the core of assertions of the last check to \p out; see
@@ -264,8 +285,8 @@ private:
 /// is set. Refused:
 /// - a NAME that is not a long option name;
 /// - the options the adapter sets itself (models, unsat assumptions and
-///   cores, the time limit), those for interpolants, and those that write
-///   files;
+///   cores, interpolants, the time limit), one that prints to standard
+///   output (interpolants-print-stats), and those that write files;
 /// - a SAT solver other than cadical (the others take no terminator, so
 ///   no time limit), and a memory limit above 2^44 - 1 MB (Bitwuzla's
 ///   conversion to bytes would wrap around);

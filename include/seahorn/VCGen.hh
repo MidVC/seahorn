@@ -5,6 +5,9 @@
 #include "seahorn/Expr/Smt/EZ3.hh"
 #include "seahorn/OperationalSemantics.hh"
 
+#include <utility>
+#include <vector>
+
 namespace seahorn {
 class CpEdge;
 /**
@@ -14,8 +17,15 @@ class CpEdge;
  * block according to the given operational semantics.
  */
 class VCGen {
+public:
+  /// A block, and the size of the side condition once it is encoded
+  using BlockEnd = std::pair<const BasicBlock *, unsigned>;
+
+private:
   OperationalSemantics &m_sem;
   Expr trueE;
+  /// where genVcForCpEdge() records block ends; null: nowhere
+  std::vector<BlockEnd> *m_blockEnds = nullptr;
 
   /// \brief Generate VC for a basic block \p bb on the edge
   ///
@@ -53,6 +63,12 @@ public:
   }
 
   virtual ~VCGen() = default;
+
+  /// \brief From now on, genVcForCpEdge() appends to \p ends each block it
+  /// encodes, in order, with the size of the side condition after it (the
+  /// last step, for the Phi nodes of the edge's target, under the target's
+  /// block). Null: no recording, as by default.
+  void recordBlockEnds(std::vector<BlockEnd> *ends) { m_blockEnds = ends; }
 
   /// \brief Generate VC for a given edge in the CutPoint graph
   ///

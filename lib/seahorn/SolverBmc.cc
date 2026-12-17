@@ -15,6 +15,14 @@
 #include "seahorn/Expr/ExprLlvm.hh"
 #include "seahorn/Support/SeaDebug.h"
 
+#include <algorithm>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
 namespace seahorn {
 /* use options from Bmc.cc*/
 extern std::string BmcSmtLogic;
@@ -90,17 +98,36 @@ static const char *answerName(solver::SolverResult r) {
                                               : "error";
 }
 
+/// A new solver of kind \p k for a confirmation, or null if there is none
+static std::unique_ptr<solver::Solver> freshSolver(solver::SolverKind k) {
+#ifdef WITH_BITWUZLA
+  if (k == solver::SolverKind::BITWUZLA)
+    return std::make_unique<solver::bitwuzla_solver_impl>();
+#endif
+  return nullptr;
+}
+
+unsigned SolverBmcEngine::secondLimit(unsigned timeout_ms) const {
+  unsigned limit = timeout_ms;
+  if (m_timeout_ms > 0 && (limit == 0 || m_timeout_ms < limit))
+    limit = m_timeout_ms;
+  return limit;
+}
+
+solver::SolverResult SolverBmcEngine::recheck(unsigned limit) {
+  m_new_smt_solver->set_timeout(limit);
+  solver::SolverResult r = m_new_smt_solver->check();
+  m_new_smt_solver->set_timeout(m_timeout_ms);
+  return r;
+}
+
 std::string SolverBmcEngine::unsatCore(ExprVector &out, unsigned timeout_ms) {
   if (m_result != solver::SolverResult::UNSAT)
     return "the last answer was not unsat";
   if (!m_new_smt_solver->enable_assertion_cores())
     return "this solver gives no cores of assertions";
-  unsigned limit = timeout_ms;
-  if (m_timeout_ms > 0 && (limit == 0 || m_timeout_ms < limit))
-    limit = m_timeout_ms;
-  m_new_smt_solver->set_timeout(limit);
-  solver::SolverResult r = m_new_smt_solver->check();
-  m_new_smt_solver->set_timeout(m_timeout_ms);
+  unsigned limit = secondLimit(timeout_ms);
+  solver::SolverResult r = recheck(limit);
   if (r == solver::SolverResult::SAT)
     ERR << "with cores on, the check answered sat after unsat without them: "
            "one of the two answers is wrong";
@@ -110,11 +137,7 @@ std::string SolverBmcEngine::unsatCore(ExprVector &out, unsigned timeout_ms) {
   m_new_smt_solver->unsat_core(core);
   if (core.empty())
     return "the solver gave an empty core";
-  std::unique_ptr<solver::Solver> fresh;
-#ifdef WITH_BITWUZLA
-  if (m_solver_kind == solver::SolverKind::BITWUZLA)
-    fresh = std::make_unique<solver::bitwuzla_solver_impl>();
-#endif
+  std::unique_ptr<solver::Solver> fresh = freshSolver(m_solver_kind);
   if (!fresh)
     return "this solver cannot check a core alone";
   fresh->set_timeout(limit);
@@ -129,6 +152,256 @@ std::string SolverBmcEngine::unsatCore(ExprVector &out, unsigned timeout_ms) {
   return "";
 }
 
+// -- plan 3.4: interpolants come from a second check with interpolants on (a
+// -- new Bitwuzla instance), as cores do, so the answer printed is the first
+// -- check's. The side conditions are split by block, in the order VCGen
+// -- encoded them, so each interpolant is a fact about the state after a
+// -- block that is enough to make the rest unsat. Bitwuzla calls its
+// -- interpolants experimental and checks them only on request
+// -- (DBG_CHECK_INTERPOLANT), so confirmInterpolants() checks them before
+// -- they are given; each of its checks holds one increment and two
+// -- interpolants, so it is small.
+
+/// The constants in \p e (as bind::IsConst), added to \p out. Without
+/// recursion: side conditions can be deep (a long chain of stores).
+static void constantsOf(Expr e, ExprSet &out) {
+  std::vector<ENode *> todo{e.get()};
+  std::unordered_set<ENode *> seen;
+  while (!todo.empty()) {
+    ENode *n = todo.back();
+    todo.pop_back();
+    if (!seen.insert(n).second)
+      continue;
+    Expr x(n);
+    if (bind::IsConst()(x)) {
+      out.insert(x);
+      continue;
+    }
+    for (auto it = n->args_begin(), end = n->args_end(); it != end; ++it)
+      todo.push_back(*it);
+  }
+}
+
+std::string
+SolverBmcEngine::blockIncrements(const std::vector<size_t> &ends,
+                                 const ExprVector &side,
+                                 std::vector<ExprVector> &incs) {
+  for (size_t b = 0, n = ends.size(); b < n; ++b)
+    if (ends[b] > side.size() || (b > 0 && ends[b] < ends[b - 1]))
+      return "the side condition shrank while it was encoded (a branch on a "
+             "constant clears it), so its blocks cannot be told apart";
+  if (ends.empty())
+    return "no block was encoded";
+  ExprSet seen;
+  std::vector<ExprVector> out(ends.size());
+  size_t start = 0;
+  for (size_t b = 0, n = ends.size(); b < n; ++b) {
+    for (size_t k = start; k < ends[b]; ++k)
+      if (seen.insert(side[k]).second)
+        out[b].push_back(side[k]);
+    start = ends[b];
+  }
+  for (size_t k = start; k < side.size(); ++k)
+    if (seen.insert(side[k]).second)
+      out.back().push_back(side[k]);
+  incs = std::move(out);
+  return "";
+}
+
+std::string
+SolverBmcEngine::confirmInterpolants(const std::vector<ExprVector> &incs,
+                                     const ExprVector &itps, SolverKind kind,
+                                     unsigned limit_ms, ExprFactory &efac) {
+  if (incs.empty() || itps.size() + 1 != incs.size())
+    return "the solver gave " + std::to_string(itps.size()) +
+           " interpolants for " + std::to_string(incs.size()) + " increments";
+
+  // -- each interpolant over constants of both sides: those first used in
+  // -- an increment of A and last used in one of B
+  std::unordered_map<Expr, std::pair<size_t, size_t>> uses;
+  for (size_t b = 0, n = incs.size(); b < n; ++b) {
+    ExprSet cs;
+    for (Expr e : incs[b])
+      constantsOf(e, cs);
+    for (Expr c : cs) {
+      auto ins = uses.insert({c, {b, b}});
+      if (!ins.second)
+        ins.first->second.second = b;
+    }
+  }
+  for (size_t j = 0, n = itps.size(); j < n; ++j) {
+    ExprSet cs;
+    constantsOf(itps[j], cs);
+    for (Expr c : cs) {
+      auto it = uses.find(c);
+      if (it == uses.end() || it->second.first > j ||
+          it->second.second <= j) {
+        ERR << "the solver's interpolant " << j << " uses " << *c
+            << ", which is not in both sides: no interpolants are given";
+        return "interpolant " + std::to_string(j) +
+               " uses a constant that is not in both sides";
+      }
+    }
+  }
+
+  // -- the chain, each link in a fresh solver
+  for (size_t j = 0, n = incs.size(); j < n; ++j) {
+    std::unique_ptr<solver::Solver> fresh = freshSolver(kind);
+    if (!fresh)
+      return "this solver cannot confirm interpolants";
+    fresh->set_timeout(limit_ms);
+    fresh->add(j == 0 ? mk<TRUE>(efac) : itps[j - 1]);
+    for (Expr e : incs[j])
+      fresh->add(e);
+    fresh->add(mk<NEG>(j + 1 == n ? mk<FALSE>(efac) : itps[j]));
+    solver::SolverResult r = fresh->check();
+    if (r == solver::SolverResult::SAT) {
+      ERR << "the solver's interpolants are wrong: the one before increment "
+          << j << " with it does not imply the one after: no interpolants "
+                  "are given";
+      return "confirming increment " + std::to_string(j) + " answered sat";
+    }
+    if (r != solver::SolverResult::UNSAT)
+      return "confirming increment " + std::to_string(j) + " answered " +
+             answerName(r);
+  }
+  return "";
+}
+
+std::string
+SolverBmcEngine::checkInterpolantsWithZ3(const std::vector<ExprVector> &incs,
+                                         const ExprVector &itps,
+                                         unsigned limit_ms, ExprFactory &efac) {
+  if (incs.size() != itps.size() + 1)
+    return "BAD 0 " + std::to_string(itps.size()) + " interpolants for " +
+           std::to_string(incs.size()) + " increments";
+  std::string unknown;
+  auto unsat = [&](const ExprVector &es, size_t j,
+                   const char *what) -> std::string {
+    solver::z3_solver_impl z3(efac);
+    z3.set_timeout(limit_ms);
+    for (Expr e : es)
+      z3.add(e);
+    SolverResult r = z3.check();
+    if (r == SolverResult::UNSAT)
+      return "";
+    return (r == SolverResult::SAT ? "BAD " : "UNKNOWN ") + std::to_string(j) +
+           " " + what;
+  };
+  // -- the constants of each side, by increment (expr::filter, not the
+  // -- engine's constantsOf(), so that this check does not share its code)
+  std::vector<ExprSet> consts(incs.size());
+  for (size_t b = 0; b < incs.size(); ++b)
+    for (Expr e : incs[b])
+      expr::filter(e, bind::IsConst(),
+                   std::inserter(consts[b], consts[b].begin()));
+  for (size_t j = 0; j < itps.size(); ++j) {
+    Expr I = itps[j];
+    ExprVector A, B;
+    ExprSet inA, inB, used;
+    for (size_t b = 0; b < incs.size(); ++b) {
+      ExprVector &side = b <= j ? A : B;
+      side.insert(side.end(), incs[b].begin(), incs[b].end());
+      ExprSet &cs = b <= j ? inA : inB;
+      cs.insert(consts[b].begin(), consts[b].end());
+    }
+    expr::filter(I, bind::IsConst(), std::inserter(used, used.begin()));
+    for (Expr c : used)
+      if (!inA.count(c) || !inB.count(c))
+        return "BAD " + std::to_string(j) + " not over shared constants";
+    ExprVector a = A;
+    a.push_back(mk<NEG>(I));
+    ExprVector b = B;
+    b.push_back(I);
+    ExprVector step = incs[j];
+    if (j > 0)
+      step.push_back(itps[j - 1]);
+    step.push_back(mk<NEG>(I));
+    for (auto [es, what] : {std::make_pair(&a, "A does not imply it"),
+                            std::make_pair(&b, "it is consistent with B"),
+                            std::make_pair(&step, "not inductive")}) {
+      std::string v = unsat(*es, j, what);
+      if (v.rfind("BAD", 0) == 0)
+        return v;
+      if (!v.empty() && unknown.empty())
+        unknown = v;
+    }
+  }
+  return unknown.empty() ? "OK" : unknown;
+}
+
+bool SolverBmcEngine::printsWithin(Expr e, size_t cap,
+                                   std::unordered_map<ENode *, size_t> &size) {
+  std::vector<std::pair<ENode *, bool>> todo{{e.get(), false}};
+  while (!todo.empty()) {
+    auto [n, ready] = todo.back();
+    todo.pop_back();
+    if (size.count(n))
+      continue;
+    if (!ready) {
+      todo.push_back({n, true});
+      for (auto it = n->args_begin(), end = n->args_end(); it != end; ++it)
+        if (!size.count(*it))
+          todo.push_back({*it, false});
+      continue;
+    }
+    size_t s = 1;
+    for (auto it = n->args_begin(), end = n->args_end(); it != end; ++it)
+      s = std::min(cap + 1, s + size.at(*it));
+    size[n] = s;
+  }
+  return size.at(e.get()) <= cap;
+}
+
+void SolverBmcEngine::printBounded(llvm::raw_ostream &os, Expr e, size_t cap,
+                                   std::unordered_map<ENode *, size_t> &size) {
+  if (printsWithin(e, cap, size))
+    os << *e;
+  else
+    os << "(not printed: " << dagSize(e) << " nodes as a DAG, more than " << cap
+       << " as a tree)";
+}
+
+std::string SolverBmcEngine::interpolants(std::vector<Interpolant> &out,
+                                          unsigned timeout_ms) {
+  m_itpIncrements.clear();
+  if (m_result != solver::SolverResult::UNSAT)
+    return "the last answer was not unsat";
+  if (m_blockEnds.size() < 2)
+    return "the formula has fewer than two blocks";
+  // -- one increment per block (before the second check: it can refuse)
+  std::vector<size_t> ends;
+  for (const VCGen::BlockEnd &be : m_blockEnds)
+    ends.push_back(be.second);
+  std::vector<ExprVector> incs;
+  std::string why = blockIncrements(ends, m_side, incs);
+  if (!why.empty())
+    return why;
+  if (!m_new_smt_solver->enable_interpolants())
+    return "this solver gives no interpolants";
+  unsigned limit = secondLimit(timeout_ms);
+  solver::SolverResult r = recheck(limit);
+  if (r == solver::SolverResult::SAT)
+    ERR << "with interpolants on, the check answered sat after unsat without "
+           "them: one of the two answers is wrong";
+  if (r != solver::SolverResult::UNSAT)
+    return std::string("with interpolants on, the check answered ") +
+           answerName(r);
+  m_itpIncrements = incs;
+
+  std::vector<ExprVector> parts(incs.begin(), incs.end() - 1);
+  ExprVector itps;
+  why = m_new_smt_solver->interpolants(parts, itps);
+  if (!why.empty())
+    return why;
+  why = confirmInterpolants(incs, itps, m_solver_kind, limit, m_efac);
+  if (!why.empty())
+    return why;
+  for (size_t j = 0, n = itps.size(); j < n; ++j)
+    out.push_back({m_blockEnds[j].first, itps[j]});
+  return "";
+}
+
 void SolverBmcEngine::encode(bool assert_formula) {
 
   // -- only run the encoding once
@@ -140,6 +413,7 @@ void SolverBmcEngine::encode(bool assert_formula) {
 
   m_semCtx = m_sem.mkContext(m_ctxState, m_side);
   VCGen vcgen(m_sem);
+  vcgen.recordBlockEnds(&m_blockEnds);
 
   // first state is the state in which execution starts
   m_states.push_back(m_semCtx->values());
@@ -175,6 +449,8 @@ void SolverBmcEngine::reset() {
   m_side.clear();
   m_states.clear();
   m_edges.clear();
+  m_blockEnds.clear();
+  m_itpIncrements.clear();
 }
 
 /// output current path condition in SMT-LIB2 format

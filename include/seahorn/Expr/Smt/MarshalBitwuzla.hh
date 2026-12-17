@@ -73,6 +73,19 @@ public:
   /// \brief Encodes a sort expression. Throws UnsupportedExpr.
   bitwuzla::Sort encode_sort(expr::Expr s);
 
+  /// \brief Decodes \p t, a term over constants this encoder made, back
+  /// into an Expr (for the interpolants Bitwuzla gives)
+  ///
+  /// Reads Boolean and bit-vector values, the constants encode_term() made
+  /// (as the Exprs they encode), and the operators encode_term() makes, plus
+  /// BV_COMP, BV_INC and BV_DEC, which Bitwuzla's rewriting makes. For any
+  /// other term (a constant this encoder did not make, a variable, a binder,
+  /// an application, floating point, a kind not listed) returns a null Expr
+  /// and sets \p why. All or nothing: no part of a term is guessed. Does not
+  /// throw.
+  expr::Expr decode_term(const bitwuzla::Term &t, expr::ExprFactory &efac,
+                         std::string &why) const;
+
 private:
   /// A term, and one more than the largest de Bruijn index that is free in
   /// its Expr (0: the Expr is closed)
@@ -111,6 +124,8 @@ private:
   bitwuzla::TermManager &m_tm;
   /// closed terms
   std::unordered_map<expr::Expr, bitwuzla::Term> m_cache;
+  /// the constants made by encode_term(), with the Exprs they encode
+  std::unordered_map<bitwuzla::Term, expr::Expr> m_consts;
   /// the binders being encoded, innermost last
   std::vector<Scope> m_scopes;
   /// variables made so far, to give each a distinct name

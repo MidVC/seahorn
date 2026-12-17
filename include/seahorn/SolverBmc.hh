@@ -22,6 +22,7 @@
 
 #include "seahorn/Analysis/CutPointGraph.hh"
 #include "seahorn/OperationalSemantics.hh"
+#include "seahorn/VCGen.hh"
 
 namespace seahorn {
 using namespace expr;
@@ -65,6 +66,16 @@ protected:
   ExprVector m_side;
   /// the limit of setTimeout() (0: none)
   unsigned m_timeout_ms = 0;
+  /// each block encode() encoded, with the size of m_side after it
+  std::vector<VCGen::BlockEnd> m_blockEnds;
+  /// the increments of the last interpolants() call; see itpIncrements()
+  std::vector<ExprVector> m_itpIncrements;
+
+  /// the limit of a second check (cores, interpolants): the smaller of
+  /// \p timeout_ms and setTimeout()'s limit, where 0 means none
+  unsigned secondLimit(unsigned timeout_ms) const;
+  /// the check again, under \p limit; setTimeout()'s limit is restored after
+  SolverResult recheck(unsigned limit);
 
 public:
   SolverBmcEngine(OperationalSemantics &sem,
@@ -93,6 +104,79 @@ public:
   /// result() stays solve()'s answer; setTimeout()'s limit is restored.
   std::string unsatCore(ExprVector &out, unsigned timeout_ms = 0);
 
+  /// A sequence interpolant: a formula over the state after a block
+  struct Interpolant {
+    /// the last block whose side conditions are in A
+    const llvm::BasicBlock *after;
+    Expr itp;
+  };
+  /// After solve() answered UNSAT: turns on the solver's interpolants,
+  /// checks again, and splits the side conditions into one increment per
+  /// block encode() encoded (what the block added; each Expr in its first
+  /// block). For each block but the last, \p out gets I with A -> I and
+  /// I & B unsat, where A is that block's increment and those before it,
+  /// and B the rest. Before giving them, a fresh solver of the same kind
+  /// confirms, with true before the first and false after the last, that
+  /// each I with the next increment implies the next I (so each is an
+  /// interpolant), and each I is checked to use only constants of both A
+  /// and B. Each check is limited to \p timeout_ms (0: none), or to
+  /// setTimeout()'s limit if that is smaller and not 0. Returns "" with the
+  /// sequence, or why there is none (\p out unchanged): the last answer was
+  /// not unsat, the solver gives no interpolants or refuses, a check was not
+  /// unsat, or a confirmation failed. result() stays solve()'s answer.
+  std::string interpolants(std::vector<Interpolant> &out,
+                           unsigned timeout_ms = 0);
+  /// The increments of the last interpolants() call that got as far as
+  /// asking the solver, in order: one per Interpolant, then B of the last
+  std::vector<ExprVector> &itpIncrements() { return m_itpIncrements; }
+
+  /// The parts of interpolants(), public for the unit tests:
+  ///
+  /// Splits \p side into one increment per block, where \p ends[b] is the
+  /// size of the side condition after block b: what each block added, each
+  /// Expr in its first block; anything after the last end joins the last.
+  /// Returns "" with \p incs, or why not (\p incs unchanged): the ends
+  /// decrease or pass the side's size, which happens when the side
+  /// condition is cleared while encoding (a branch on a constant), so the
+  /// blocks cannot be told apart.
+  static std::string blockIncrements(const std::vector<size_t> &ends,
+                                     const ExprVector &side,
+                                     std::vector<ExprVector> &incs);
+  /// Whether \p itps (one fewer than \p incs) is a sequence interpolant of
+  /// \p incs: each I_j uses only constants that appear both in increments
+  /// 0..j and in increments j+1..n-1, and a fresh solver of kind \p kind,
+  /// limited to \p limit_ms (0: none), finds each link I_{j-1} & F_j & !I_j
+  /// unsat, with I_{-1} = true and I_{n-1} = false. By induction on j that
+  /// gives A_j -> I_j, and backwards I_j & B_j unsat. Returns "" if so, or
+  /// why not; logs an error when a link is sat or a constant is not shared
+  /// (the solver gave a wrong sequence).
+  static std::string confirmInterpolants(const std::vector<ExprVector> &incs,
+                                         const ExprVector &itps,
+                                         SolverKind kind, unsigned limit_ms,
+                                         ExprFactory &efac);
+  /// Z3's verdict on interpolants \p itps of increments \p incs
+  /// (--horn-bmc-check-itp), on the full partitions and apart from
+  /// confirmInterpolants(): for each I_j, over constants of both A_j
+  /// (increments 0..j) and B_j (the rest), A_j & !I_j, I_j & B_j, and
+  /// I_{j-1} & F_j & !I_j each unsat in a fresh Z3 limited to \p limit_ms.
+  /// "OK", or "BAD J what" / "UNKNOWN J what" for the first problem (a BAD
+  /// before any UNKNOWN)
+  static std::string checkInterpolantsWithZ3(const std::vector<ExprVector> &incs,
+                                             const ExprVector &itps,
+                                             unsigned limit_ms,
+                                             ExprFactory &efac);
+  /// Whether \p e has at most \p cap nodes as a tree (Expr's printer writes
+  /// shared subterms out each time). Counts each DAG node once, in \p size
+  /// (sizes saturate at cap + 1, so keep one map per cap), without
+  /// recursion
+  static bool printsWithin(Expr e, size_t cap,
+                           std::unordered_map<ENode *, size_t> &size);
+  /// Prints \p e to \p os if printsWithin(e, cap), else a placeholder
+  /// "(not printed: N nodes as a DAG, more than CAP as a tree)" (plan 3.3:
+  /// a core of opsem's memset.symbolic.unaligned.unsat.ll took over 3 GB to
+  /// print in 5 s)
+  static void printBounded(llvm::raw_ostream &os, Expr e, size_t cap,
+                           std::unordered_map<ENode *, size_t> &size);
   /// limits each check of the solver to \p ms milliseconds (0: none);
   /// false if the solver cannot (see Solver::set_timeout)
   bool setTimeout(unsigned ms) {

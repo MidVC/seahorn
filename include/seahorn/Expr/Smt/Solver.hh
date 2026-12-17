@@ -9,6 +9,8 @@
 #include "llvm/ADT/iterator_range.h"
 
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace llvm {
 class raw_ostream;
@@ -62,6 +64,24 @@ public:
       together. Like add(), it ends the life of models and cores. Returns
       false if this solver cannot give them (then nothing changes). **/
   virtual bool enable_assertion_cores() { return false; }
+
+  /** Turn on interpolants until reset(); see interpolants(). Like add(), it
+      ends the life of models and cores. Returns false if this solver cannot
+      give them (then nothing changes). **/
+  virtual bool enable_interpolants() { return false; }
+
+  /** A sequence of interpolants after a check() that answered UNSAT, with
+      interpolants turned on before it: parts[i] is an increment, so A_i is
+      the union of parts[0..i] and B_i the other assertions, and out gets
+      I_i with A_i -> I_i and I_i & B_i unsat, over symbols of both, for each
+      i, as the solver computed them: callers must confirm them before
+      relying on them (SolverBmcEngine::confirmInterpolants does). Every
+      Expr in a part must be one given to add(), in an open scope. Returns
+      "" on success, or why there are none, with out unchanged. **/
+  virtual std::string interpolants(const std::vector<expr::ExprVector> &parts,
+                                   expr::ExprVector &out) {
+    return "this solver gives no interpolants";
+  }
 
   /** Push a context */
   virtual void push() = 0;
