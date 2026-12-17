@@ -238,6 +238,112 @@ bool needsQuantifier(Expr e) {
   });
 }
 
+// -- (below, after the test that introduced it)
+Expr expandFunctionEqualities(Expr e, ExprMap &cache);
+
+/// \p e is a forall or an exists
+bool isQuantifier(Expr e) { return isOpX<FORALL>(e) || isOpX<EXISTS>(e); }
+
+/// \p e with the bound variable \p idx (counting the binders crossed)
+/// replaced by the closed term \p v. (SeaHorn's bind::sub keeps its visitors
+/// in a vector while holding references to them, so a body with two levels
+/// of binders inside makes it read freed memory: seen 2026-12-17.)
+Expr instantiate(Expr e, unsigned idx, Expr v,
+                 std::map<std::pair<Expr, unsigned>, Expr> &cache) {
+  if (bind::isBVar(e))
+    return bind::bvarId(e) == idx ? v : e;
+  if (e->arity() == 0 || bind::IsConst()(e) || bind::isFdecl(e))
+    return e;
+  auto it = cache.find({e, idx});
+  if (it != cache.end())
+    return it->second;
+  ExprVector args(e->args_begin(), e->args_end());
+  bool changed = false;
+  if (isOp<BinderOp>(e)) {
+    // -- the declarations stay; the body is one binder deeper
+    Expr b = instantiate(args.back(), idx + 1, v, cache);
+    changed = b != args.back();
+    args.back() = b;
+  } else {
+    for (Expr &a : args) {
+      Expr b = instantiate(a, idx, v, cache);
+      changed |= b != a;
+      a = b;
+    }
+  }
+  Expr res = changed ? e->efac().mkNary(e->op(), args) : e;
+  cache.insert({{e, idx}, res});
+  return res;
+}
+
+/// \p e with each forall and exists replaced by the conjunction or
+/// disjunction of its instances, one per value of its variable (a Bool, or a
+/// bit-vector of at most 4 bits), outermost first. A null Expr if a
+/// quantifier has several variables or a wider one, sits inside a lambda
+/// (its body may use the lambda's variable), or \p budget instances run
+/// out. \p cache holds closed terms only (plan 3.6)
+Expr expandQuantifiers(Expr e, ExprMap &cache, unsigned &budget) {
+  auto it = cache.find(e);
+  if (it != cache.end())
+    return it->second;
+  Expr res = e;
+  if (isQuantifier(e)) {
+    if (bind::numBound(e) != 1)
+      return Expr();
+    Expr sort = bind::boundSort(e, 0);
+    ExprVector values;
+    if (isOpX<BOOL_TY>(sort)) {
+      values = {mk<FALSE>(e->efac()), mk<TRUE>(e->efac())};
+    } else if (isOpX<BVSORT>(sort) && bv::width(sort) <= 4) {
+      for (unsigned i = 0, w = bv::width(sort); i < (1u << w); ++i)
+        values.push_back(bv::bvnum(expr::mpz_class(i), w, e->efac()));
+    } else {
+      return Expr();
+    }
+    ExprVector inst;
+    for (Expr v : values) {
+      if (budget == 0)
+        return Expr();
+      --budget;
+      std::map<std::pair<Expr, unsigned>, Expr> sub;
+      Expr x =
+          expandQuantifiers(instantiate(bind::body(e), 0, v, sub), cache, budget);
+      if (!x)
+        return Expr();
+      inst.push_back(x);
+    }
+    res = isOpX<FORALL>(e) ? mknary<AND>(inst) : mknary<OR>(inst);
+  } else if (isOpX<LAMBDA>(e)) {
+    if (anySubterm(bind::body(e), isQuantifier))
+      return Expr();
+  } else if (e->arity() > 0 && !bind::IsConst()(e)) {
+    ExprVector args;
+    bool changed = false;
+    for (unsigned i = 0, sz = e->arity(); i < sz; ++i) {
+      Expr a = expandQuantifiers(e->arg(i), cache, budget);
+      if (!a)
+        return Expr();
+      args.push_back(a);
+      changed |= a != e->arg(i);
+    }
+    if (changed)
+      res = e->efac().mkNary(e->op(), args);
+  }
+  cache.insert({e, res});
+  return res;
+}
+
+/// \p f with every quantifier and every equality with a function expanded
+/// over all values (expandQuantifiers, expandFunctionEqualities), so that
+/// Z3 needs no quantifier procedure for it; a null Expr where
+/// expandQuantifiers gives up (plan 3.6)
+Expr quantifierFree(Expr f) {
+  ExprMap qcache, fcache;
+  unsigned budget = 4096;
+  Expr g = expandQuantifiers(f, qcache, budget);
+  return g ? expandFunctionEqualities(g, fcache) : Expr();
+}
+
 /// \p e has an equality or disequality between arrays inside
 bool hasArrayEquality(Expr e) {
   return anySubterm(e, [](Expr x) {
@@ -712,7 +818,42 @@ public:
                            "x" + std::to_string(w) + (pick(2) ? "a" : "b"), w),
                        bv(w, 3)));
     }
+    // -- (review of plan 3.6) a constant defined by a quantified formula and
+    // -- used nowhere else: Bitwuzla substitutes it away, so its value needs
+    // -- the quantifier, which ensure_model registers before solving again
     return conj.size() == 1 ? conj[0] : mknary<AND>(conj);
+  }
+
+  /// (review of plan 3.6) In a quarter of the calls, a definition of a
+  /// constant by a quantified formula, the constant used nowhere else
+  /// (dq, or dqx<w> = ite(Q, ..)); else null. Bitwuzla substitutes such a
+  /// constant away, so its value needs the quantifier, which ensure_model
+  /// registers before solving again. Its own generator, so that formula()'s
+  /// formulas stay those of earlier steps.
+  Expr quantifiedDefinition() {
+    m_pool.clear();
+    m_arrays.clear();
+    m_funcs.clear();
+    m_main = 1 + pick(4);
+    if (!chance(25))
+      return Expr();
+    unsigned w = width();
+    return pick(2) ? mk<EQ>(m_env.boolc("dq"), quantifier(2))
+                   : mk<EQ>(m_env.bvc("dqx" + std::to_string(w), w),
+                            mk<ITE>(quantifier(2), bv(w, 2), bv(w, 2)));
+  }
+
+  /// A quantifier over a narrow bit-vector
+  Expr quantifier(unsigned d) {
+    static const std::vector<BinOp> cmps = {
+        binop<EQ>(),   binop<NEQ>(),  binop<BULT>(), binop<BULE>(),
+        binop<BUGT>(), binop<BUGE>(), binop<BSLT>(), binop<BSLE>(),
+        binop<BSGT>(), binop<BSGE>()};
+    Expr x = boundConst(m_main);
+    Expr body =
+        cmps[pick(cmps.size())](mk<BADD>(x, bv(m_main, d)), bv(m_main, d));
+    return pick(2) ? bind::abs<FORALL>(ExprVector{x}, body)
+                   : bind::abs<EXISTS>(ExprVector{x}, body);
   }
 
   Expr boolean(unsigned depth) {
@@ -769,15 +910,9 @@ public:
       // -- not judge them. The unit tests, SeaHorn's lambda-mode formulas in
       // -- the formula check, and the memphi examples have them.)
       case 7:
-      case 8: {
-        // -- a quantifier over a narrow bit-vector
-        Expr x = boundConst(m_main);
-        Expr body =
-            cmps[pick(cmps.size())](mk<BADD>(x, bv(m_main, d)), bv(m_main, d));
-        e = pick(2) ? bind::abs<FORALL>(ExprVector{x}, body)
-                    : bind::abs<EXISTS>(ExprVector{x}, body);
+      case 8:
+        e = quantifier(d);
         break;
-      }
       default:
         // -- the multiplication tests only on narrow widths, to stay fast
         e = ovfs[pick(w <= 16 ? 9 : 6)](bv(w, d), bv(w, d));
@@ -1112,6 +1247,8 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
   Env env;
   EZ3 z3(env.efac);
   RandomFormulas gen(env, seed);
+  RandomFormulas defs(env, seed + 104729);
+  Expr core, def;
   // -- Z3's time limit for each formula check
   const unsigned check_ms = envOr("BITWUZLA_FUZZ_CHECK_MS", 10000);
 
@@ -1120,13 +1257,28 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
   // -- check that runs out is unknown.
   const unsigned solve_ms = envOr("BITWUZLA_FUZZ_SOLVE_MS", 5000);
   const unsigned wall_ms = 4 * solve_ms;
-  bitwuzla_solver_impl adapter(settings);
+  // -- BITWUZLA_FUZZ_BW_OPTS=a=b,c=d adds options (e.g. log-level=1, to
+  // -- count Bitwuzla's second solves in its log)
+  std::vector<std::string> opts = settings;
+  if (const char *extra = std::getenv("BITWUZLA_FUZZ_BW_OPTS")) {
+    std::string all(extra);
+    for (size_t at = 0; at <= all.size();) {
+      size_t comma = all.find(',', at);
+      if (comma == std::string::npos)
+        comma = all.size();
+      if (comma > at)
+        opts.push_back(all.substr(at, comma - at));
+      at = comma + 1;
+    }
+  }
+  bitwuzla_solver_impl adapter(opts);
   adapter.set_timeout(solve_ms);
   Solver &s = adapter;
   ZParams<EZ3> zparams(z3);
   zparams.set("timeout", solve_ms);
-  // -- quantified checks killed after wall_ms (boundedCheck)
-  unsigned bw_timeouts = 0;
+  // -- quantified checks killed after wall_ms (boundedCheck); checks that
+  // -- failed (ERROR), and those not on the known case
+  unsigned bw_timeouts = 0, bw_errors = 0, unexplained_errors = 0;
 
   unsigned sat = 0, unsat = 0, z3_unknown = 0, disagreements = 0,
            bad_models = 0;
@@ -1147,11 +1299,24 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
   unsigned arrays_compared = 0, refused = 0, not_refused = 0;
   // -- sat models with no values (an equality of narrow arrays in f)
   unsigned refused_models = 0;
+  // -- plan 3.6: quantified sat models checked on the expansion, or not
+  // -- expanded; terms with a quantifier inside, without a value
+  unsigned quantified_models = 0, quantified_unexpanded = 0,
+           quantifiers_refused = 0, expansion_agrees = 0, expansion_differs = 0;
   // -- verdicts of the formula check (translation validation) on every f
   std::map<EncodingVerdict, unsigned> encoding;
   Expr f;
   for (unsigned i = 0; i < 2 * n; ++i) {
-    f = i % 2 == 0 ? gen.formula() : mk<NEG>(f);
+    // -- (review of plan 3.6) a quarter of the formulas and their negations
+    // -- also define a fresh constant by a quantified formula; the negation
+    // -- keeps that definition outside (negated, it makes almost every
+    // -- formula sat)
+    if (i % 2 == 0) {
+      core = gen.formula();
+      def = defs.quantifiedDefinition();
+    }
+    Expr g = i % 2 == 0 ? core : mk<NEG>(core);
+    f = def ? mk<AND>(g, def) : g;
     if (anySubterm(f,
                    [](Expr x) { return isOpX<SELECT>(x) || isArrayTerm(x); }))
       ++with_arrays;
@@ -1188,6 +1353,23 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
         quantified ? boundedCheck(s, wall_ms, timedOut) : s.check();
     if (timedOut)
       ++bw_timeouts;
+    if (r == SolverResult::ERROR) {
+      // -- (found with the definitions of plan 3.6's review) Bitwuzla 0.9.1
+      // -- turns its "unsupported" exception into unknown in check_sat's
+      // -- first solve, but not in ensure_model's second one
+      // -- (solving_context.cpp:66-84): an equality over constant arrays met
+      // -- there escapes, and the adapter answers ERROR, a non-answer
+      // -- (SeaHorn prints unknown). Only that case is expected
+      ++bw_errors;
+      if (!quantified ||
+          !anySubterm(f, [](Expr x) { return isOpX<CONST_ARRAY>(x); })) {
+        ++unexplained_errors;
+        MESSAGE(label << " formula " << i
+                      << ": Bitwuzla's check failed, without a quantifier and "
+                         "a constant array");
+      }
+      continue;
+    }
     ZSolver<EZ3> zs(z3);
     zs.set(zparams);
     zs.assertExpr(f);
@@ -1214,8 +1396,30 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
     if (r != (zr ? SolverResult::SAT : SolverResult::UNSAT)) {
       ++disagreements;
       MESSAGE(label << " formula " << i << " (seed " << seed << "): z3 says "
-                    << (zr ? "sat" : "unsat"));
+                    << std::string(zr ? "sat" : "unsat") << ", Bitwuzla "
+                    << std::string(r == SolverResult::SAT     ? "sat"
+                                   : r == SolverResult::UNSAT ? "unsat"
+                                                              : "error"));
       continue;
+    }
+    // -- plan 3.6: the oracle below is no better than the expansion, so Z3
+    // -- must answer on the expansion as both solvers did on f
+    if (quantified) {
+      if (Expr g = quantifierFree(f)) {
+        ZSolver<EZ3> ze(z3);
+        ze.set(zparams);
+        ze.assertExpr(g);
+        boost::tribool zg = ze.solve();
+        if (!boost::indeterminate(zg) && bool(zg) == bool(zr)) {
+          ++expansion_agrees;
+        } else {
+          ++expansion_differs;
+          MESSAGE("formula " << i << ": z3 on the expansion: "
+                             << (boost::indeterminate(zg) ? "unknown"
+                                 : zg                      ? "sat"
+                                                           : "unsat"));
+        }
+      }
     }
     if (r == SolverResult::UNSAT) {
       ++unsat;
@@ -1223,10 +1427,9 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
     }
     ++sat;
 
-    // -- with an equality of narrow arrays in f, or a quantifier, the model
-    // -- must have no values at all (Bitwuzla may give constants wrong ones,
-    // -- or solve again while values are read)
-    if (hasNarrowArrayEquality(f) || quantified) {
+    // -- with an equality of narrow arrays in f, the model must have no
+    // -- values at all (Bitwuzla may give constants wrong ones)
+    if (hasNarrowArrayEquality(f)) {
       ++refused_models;
       Solver::model_ref model = s.get_model();
       ExprSet seen;
@@ -1243,6 +1446,19 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
         }
       }
       continue;
+    }
+
+    // -- with a quantifier, the values come from Bitwuzla's final model too
+    // -- (plan 3.6). Z3 checks them on f with every quantifier expanded, so
+    // -- no quantifier procedure judges them
+    Expr fz = f;
+    if (quantified) {
+      fz = quantifierFree(f);
+      if (!fz) {
+        ++quantified_unexpanded;
+        continue;
+      }
+      ++quantified_models;
     }
 
     // -- the model, through the Solver interface. Evaluate every term of f,
@@ -1275,9 +1491,13 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
     ExprSet consts;
     for (auto &tv : values)
       filter(tv.first, bind::IsConst(), std::inserter(consts, consts.begin()));
+    // -- (terms stop at a binder: constants in a quantifier's body are fixed
+    // -- too, or Z3 could pick values of its own for them)
+    if (quantified)
+      filter(f, bind::IsConst(), std::inserter(consts, consts.begin()));
     ZSolver<EZ3> certify(z3);
     certify.set(zparams);
-    certify.assertExpr(f);
+    certify.assertExpr(fz);
     bool all_values = true;
     for (Expr c : consts) {
       Expr v = model->eval(c, true);
@@ -1314,6 +1534,17 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
           ++not_refused;
           MESSAGE("formula " << i << ": the model gives " << *v
                              << " for the function " << *tv.first);
+        }
+        continue;
+      }
+      if (needsQuantifier(tv.first)) {
+        // -- a term with a quantifier inside (for Bitwuzla) has no value
+        if (isOpX<NONDET>(v)) {
+          ++quantifiers_refused;
+        } else {
+          ++not_refused;
+          MESSAGE("formula " << i << ": the model gives " << *v << " for "
+                             << *tv.first << ", which has a quantifier");
         }
         continue;
       }
@@ -1368,18 +1599,26 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
           << " differ from z3, " << non_values << " not values, " << refused
           << " refused (array equality), " << not_refused << " not refused; "
           << refused_models
-          << " sat models without values (narrow array equality or "
-             "quantifier); "
+          << " sat models without values (narrow array equality); "
+          << quantified_models << " quantified sat models checked on the "
+          << "expansion (" << quantified_unexpanded << " not expanded), "
+          << quantifiers_refused << " terms with a quantifier without value, "
+          << expansion_agrees << " expansions answered as the formula ("
+          << expansion_differs << " not); "
           << with_lambdas << " with lambdas, " << with_quantifiers
           << " with quantifiers, " << functions_refused
           << " functions without value; " << bw_timeouts
-          << " quantified checks killed after " << wall_ms << " ms");
+          << " quantified checks killed after " << wall_ms << " ms; "
+          << bw_errors << " checks failed (" << unexplained_errors
+          << " not on a quantified formula with a constant array)");
   // -- every formula Bitwuzla got is Z3's formula, not only equisatisfiable
   CHECK(encoding[EncodingVerdict::SAME] == 2 * n);
   CHECK(not_encoded == 0);
-  CHECK(sat + unsat + z3_unknown + bw_unknown + disagreements + not_encoded ==
+  CHECK(sat + unsat + z3_unknown + bw_unknown + disagreements + not_encoded +
+            bw_errors ==
         2 * n);
   CHECK(disagreements == 0);
+  CHECK(unexplained_errors == 0);
   // -- unknown only where Bitwuzla says it is incomplete, and rarely
   if (complete) {
     CHECK(unexplained_unknown == 0);
@@ -1390,6 +1629,7 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
   CHECK(z3_unknown_plain == 0);
   CHECK(non_values == 0);
   CHECK(value_mismatches == 0);
+  CHECK(expansion_differs == 0);
   // -- every sat formula has at least one term
   CHECK(evaluated >= sat);
   if (!label.empty()) {
@@ -1409,6 +1649,10 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
   CHECK(with_arrays >= 2 * n / 4);
   CHECK(with_lambdas >= 2 * n / 4);
   CHECK(with_quantifiers >= 2 * n / 10);
+  // -- plan 3.6, Q3: quantified models checked, and most of them expanded
+  CHECK(quantified_models >= 10);
+  CHECK(10 * quantified_unexpanded <= quantified_models + quantified_unexpanded);
+  CHECK(expansion_agrees >= with_quantifiers / 2);
 }
 
 TEST_CASE("bitwuzla.random formulas agree with z3") {
@@ -2993,29 +3237,148 @@ TEST_CASE("bitwuzla.model with lambdas and quantifiers") {
   CHECK(isOpX<NONDET>(m->eval(mk<AND>(mk<EQ>(x, x), all), true)));
   CHECK(isOpX<NONDET>(m->eval(mk<ITE>(mk<EQ>(A, mem), x, p), true)));
   CHECK(m->eval(x, false) == vx);
-  // -- while an assertion has a quantifier (here from an equality with a
-  // -- function), no term has a value
-  CHECK(s.add(mk<EQ>(A, mem)));
+  // -- plan 3.6, Q2: while an assertion has a quantifier (here from an
+  // -- equality with a function), terms without one still have values, from
+  // -- Bitwuzla's final model. A = mem says A[p] = 7; mem(x) = 3 then says
+  // -- x != p and A[x] = 3
+  Expr memEq = mk<EQ>(A, mem);
+  CHECK(s.add(memEq));
   REQUIRE(s.check() == SolverResult::SAT);
   Solver::model_ref mq = s.get_model();
-  for (Expr t : {x, p, mk<FAPP>(mem, x), mk<EQ>(x, x)}) {
-    INFO(*t);
-    CHECK(isOpX<NONDET>(mq->eval(t, true)));
-  }
+  Expr qx = mq->eval(x, true), qp = mq->eval(p, true), qA = mq->eval(A, true);
+  REQUIRE(isUnsignedBvNum(qx));
+  REQUIRE(isUnsignedBvNum(qp));
+  REQUIRE(isArrayValue(qA));
+  CHECK(mq->eval(mk<FAPP>(mem, x), true) == env.num(3, 8));
+  CHECK(isOpX<TRUE>(mq->eval(mk<EQ>(x, x), true)));
+  Expr fixed = mk<AND>(mk<EQ>(x, qx), mk<EQ>(p, qp), mk<EQ>(A, qA));
+  // -- Z3 on the formula with the equality expanded (256 indices), and on
+  // -- what it means, with no quantifier for either solver
+  Expr both = mk<AND>(mk<EQ>(mk<FAPP>(mem, x), env.num(3, 8)), memEq);
+  Expr bothZ3 = quantifierFree(both);
+  REQUIRE(bothZ3);
+  CHECK_FALSE(needsQuantifier(bothZ3));
+  CHECK(z3Valid(z3, mk<IMPL>(fixed, bothZ3)));
+  CHECK(z3Valid(z3, mk<IMPL>(fixed, mk<AND>(mk<EQ>(select(A, p), env.num(7, 8)),
+                                            mk<NEQ>(x, p),
+                                            mk<EQ>(select(A, x),
+                                                   env.num(3, 8))))));
+  // -- terms with a quantifier inside still have none; a struct's fields do
+  CHECK(isOpX<NONDET>(mq->eval(memEq, true)));
+  CHECK(isOpX<NONDET>(mq->eval(all, true)));
+  CHECK(isOpX<NONDET>(mq->eval(mk<ITE>(memEq, x, p), true)));
   Expr st = mq->eval(strct::mk(x, p), true);
   REQUIRE(isOpX<MK_STRUCT>(st));
-  CHECK(isOpX<NONDET>(st->arg(0)));
-  // -- and after reset, values come back
+  CHECK(st->arg(0) == qx);
+  CHECK(st->arg(1) == qp);
+  // -- a later check that is not sat ends the model's life (unchanged)
+  CHECK(s.add(mk<NEQ>(x, x)));
+  REQUIRE(s.check() == SolverResult::UNSAT);
+  CHECK(isOpX<NONDET>(mq->eval(x, true)));
+  // -- after reset, values as before
   s.reset();
   CHECK(s.add(mk<EQ>(x, env.num(5, 8))));
   REQUIRE(s.check() == SolverResult::SAT);
   CHECK(s.get_model()->eval(x, true) == env.num(5, 8));
-  // -- a forall written in SeaHorn sets the guard too
-  CHECK(s.add(mk<FORALL>(
+  // -- a forall written in SeaHorn: values too
+  Expr trivially = mk<FORALL>(
       env.bdecl("y", 8),
-      mk<EQ>(mk<BAND>(env.bvar(0, 8), env.num(0, 8)), env.num(0, 8)))));
+      mk<EQ>(mk<BAND>(env.bvar(0, 8), env.num(0, 8)), env.num(0, 8)));
+  CHECK(s.add(trivially));
   REQUIRE(s.check() == SolverResult::SAT);
-  CHECK(isOpX<NONDET>(s.get_model()->eval(x, true)));
+  CHECK(s.get_model()->eval(x, true) == env.num(5, 8));
+  // -- and a quantifier in an assumption: forall z (4 bits). z & m = 0
+  // -- forces m = 0. Z3 checks the values on the expansion (16 instances)
+  s.reset();
+  Expr m4 = env.bvc("m4", 4), k4 = env.bvc("k4", 4);
+  CHECK(s.add(mk<BULT>(k4, env.num(3, 4))));
+  Expr allZ = mk<FORALL>(
+      env.bdecl("z", 4),
+      mk<EQ>(mk<BAND>(env.bvar(0, 4), m4), env.num(0, 4)));
+  ExprVector as{allZ, mk<EQ>(mk<BADD>(k4, m4), env.num(2, 4))};
+  REQUIRE(s.check_with_assumptions(lits(as)) == SolverResult::SAT);
+  Solver::model_ref ma = s.get_model();
+  CHECK(ma->eval(m4, true) == env.num(0, 4));
+  CHECK(ma->eval(k4, true) == env.num(2, 4));
+  CHECK(isOpX<NONDET>(ma->eval(allZ, true)));
+  Expr allZexp = quantifierFree(allZ);
+  REQUIRE(allZexp);
+  CHECK(isOpX<AND>(allZexp));
+  CHECK(allZexp->arity() == 16);
+  CHECK(z3Valid(z3, mk<IMPL>(mk<EQ>(m4, ma->eval(m4, true)), allZexp)));
+  // -- an equality of narrow arrays in an assumption still blanks the model
+  Expr B2 = env.arrc("B2", 2, 8), C2 = env.arrc("C2", 2, 8);
+  ExprVector narrow{allZ, mk<EQ>(B2, C2)};
+  REQUIRE(s.check_with_assumptions(lits(narrow)) == SolverResult::SAT);
+  CHECK(isOpX<NONDET>(s.get_model()->eval(k4, true)));
+}
+
+TEST_CASE("bitwuzla.quantifier expansion") {
+  // -- plan 3.6: the fuzzers' oracle. Each instance is the body with the
+  // -- variable replaced; a nested quantifier sees the outer value; a
+  // -- quantifier in a lambda, a wide one, or too many instances: none
+  Env env;
+  EZ3 z3(env.efac);
+  Expr c = env.bvc("c", 2), c4 = env.bvc("c4", 4);
+  Expr x0 = env.bvar(0, 2), x1 = env.bvar(1, 2);
+  // -- exists y. y = c: four instances, one per value
+  Expr ex = mk<EXISTS>(env.bdecl("y", 2), mk<EQ>(x0, c));
+  Expr exp = quantifierFree(ex);
+  REQUIRE(exp);
+  REQUIRE(isOpX<OR>(exp));
+  CHECK(exp->arity() == 4);
+  for (unsigned i = 0; i < 4; ++i)
+    CHECK(exp->arg(i) == mk<EQ>(env.num(i, 2), c));
+  // -- forall u. exists v. v = u + c, true; and forall u. exists v. u < v,
+  // -- false (u = 3). Z3 decides the expansions as Bitwuzla decides the
+  // -- quantified formulas
+  Expr inner1 = mk<EXISTS>(env.bdecl("v", 2), mk<EQ>(x0, mk<BADD>(x1, c)));
+  Expr nested1 = mk<FORALL>(env.bdecl("u", 2), inner1);
+  Expr inner2 = mk<EXISTS>(env.bdecl("v", 2), mk<BULT>(x1, x0));
+  Expr nested2 = mk<FORALL>(env.bdecl("u", 2), inner2);
+  for (auto [f, holds] : {std::pair{nested1, true}, std::pair{nested2, false}}) {
+    Expr g = quantifierFree(f);
+    REQUIRE(g);
+    CHECK_FALSE(anySubterm(g, isQuantifier));
+    CHECK(z3Valid(z3, g) == holds);
+    CHECK(z3Valid(z3, mk<NEG>(g)) == !holds);
+    bitwuzla_solver_impl b;
+    Solver &s = b;
+    CHECK(s.add(f));
+    CHECK(s.check() == (holds ? SolverResult::SAT : SolverResult::UNSAT));
+  }
+  // -- a body with two levels of lambdas inside (bind::sub crashed on it):
+  // -- exists y. (lambda a. (lambda b. b + y)(a))(c) = 0 holds (y = -c)
+  Expr innerLam = env.lam("b", 2, mk<BADD>(env.bvar(0, 2), env.bvar(2, 2)));
+  Expr outerLam = env.lam("a", 2, mk<FAPP>(innerLam, env.bvar(0, 2)));
+  Expr exLam = mk<EXISTS>(env.bdecl("y", 2),
+                          mk<EQ>(mk<FAPP>(outerLam, c), env.num(0, 2)));
+  Expr gLam = quantifierFree(exLam);
+  REQUIRE(gLam);
+  CHECK(isOpX<OR>(gLam));
+  CHECK(gLam->arity() == 4);
+  CHECK(z3Valid(z3, gLam));
+  // -- a Bool variable: two instances
+  Expr allB = mk<FORALL>(bind::fname(env.boolc("b")), env.boolc("q"));
+  Expr gB = quantifierFree(allB);
+  REQUIRE(gB);
+  CHECK(gB == mk<AND>(env.boolc("q"), env.boolc("q")));
+  // -- refused: 5 bits, a quantifier inside a lambda, too many instances
+  CHECK_FALSE(quantifierFree(
+      mk<FORALL>(env.bdecl("w", 5), mk<EQ>(env.bvar(0, 5), env.bvar(0, 5)))));
+  Expr lam = env.lam("a", 2, mk<ITE>(inner2, env.num(1, 2), env.num(0, 2)));
+  CHECK_FALSE(quantifierFree(mk<EQ>(mk<FAPP>(lam, c), c)));
+  // -- (instances that are equal are shared, so the body uses every
+  // -- variable: 16 + 256 + 4096 distinct instances; two levels fit)
+  Expr deep = mk<EQ>(mk<BADD>(env.bvar(0, 4), env.bvar(1, 4)), env.bvar(2, 4));
+  for (unsigned i = 0; i < 3; ++i)
+    deep = mk<FORALL>(env.bdecl("d" + std::to_string(i), 4), deep);
+  CHECK_FALSE(quantifierFree(deep));
+  Expr two = mk<FORALL>(
+      env.bdecl("e1", 4),
+      mk<FORALL>(env.bdecl("e0", 4),
+                 mk<EQ>(mk<BADD>(env.bvar(0, 4), env.bvar(1, 4)), c4)));
+  CHECK(quantifierFree(two));
 }
 
 TEST_CASE("bitwuzla.encoding check with lambdas") {
@@ -3689,9 +4052,10 @@ TEST_CASE("bitwuzla.scopes") {
 }
 
 TEST_CASE("bitwuzla.scopes restore the model guards") {
-  // -- an assertion with a quantifier, or with an equality of narrow arrays,
-  // -- inside a scope removes model values until its pop; added again, it
-  // -- removes them again
+  // -- an assertion with an equality of narrow arrays inside a scope removes
+  // -- model values until its pop; added again, it removes them again. One
+  // -- with a quantifier keeps them (plan 3.6: values come from Bitwuzla's
+  // -- final model), in a scope or not
   Env env;
   bitwuzla_solver_impl bzla;
   Solver &s = bzla;
@@ -3711,26 +4075,47 @@ TEST_CASE("bitwuzla.scopes restore the model guards") {
     for (int round = 0; round < 2; ++round) {
       s.push();
       CHECK(s.add(g));
-      CHECK(isOpX<NONDET>(value()));
+      if (g == withQ) {
+        CHECK(value() == env.num(5, 8));
+        CHECK(s.get_model()->eval(y, true) == env.num(1, 8));
+      } else {
+        CHECK(isOpX<NONDET>(value()));
+      }
       s.pop();
       CHECK(value() == env.num(5, 8));
     }
   }
   // -- a guard set before a push stays after its pop
   s.push();
-  CHECK(s.add(withQ));
+  CHECK(s.add(withEq));
   s.push();
   s.pop();
   CHECK(isOpX<NONDET>(value()));
   s.pop();
   CHECK(value() == env.num(5, 8));
+  // -- with both, the narrow-array guard alone blanks the model; popping it
+  // -- leaves the quantifier's scope with values
+  s.push();
+  CHECK(s.add(withQ));
+  s.push();
+  CHECK(s.add(withEq));
+  CHECK(isOpX<NONDET>(value()));
+  s.pop();
+  CHECK(value() == env.num(5, 8));
+  s.pop();
 
-  // -- an assumption with either: no values for that check only, whether the
-  // -- next check has assumptions or not
+  // -- an assumption with an equality of narrow arrays: no values for that
+  // -- check only, whether the next check has assumptions or not; one with a
+  // -- quantifier: values
   for (Expr g : {withQ, withEq}) {
     ExprVector as{g}, other{mk<EQ>(y, env.num(3, 8))};
     REQUIRE(s.check_with_assumptions(lits(as)) == SolverResult::SAT);
-    CHECK(isOpX<NONDET>(s.get_model()->eval(x, true)));
+    if (g == withQ) {
+      CHECK(s.get_model()->eval(x, true) == env.num(5, 8));
+      CHECK(s.get_model()->eval(y, true) == env.num(1, 8));
+    } else {
+      CHECK(isOpX<NONDET>(s.get_model()->eval(x, true)));
+    }
     CHECK(value() == env.num(5, 8));
     REQUIRE(s.check_with_assumptions(lits(as)) == SolverResult::SAT);
     REQUIRE(s.check_with_assumptions(lits(other)) == SolverResult::SAT);
@@ -5803,6 +6188,9 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
            disagreements = 0;
   unsigned cores = 0, bad_cores = 0, smaller_cores = 0, cores_undecided = 0;
   unsigned models = 0, bad_models = 0, non_values = 0, refused_models = 0;
+  // -- plan 3.6: quantified sat models checked on the expansion, or not
+  // -- expanded
+  unsigned quantified_models = 0, quantified_unexpanded = 0;
   unsigned prints = 0, print_errors = 0, print_disagreements = 0,
            print_lambdas = 0, print_unknown = 0;
   std::map<EncodingVerdict, unsigned> printed, printed_quantified;
@@ -6151,10 +6539,24 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
           continue;
         }
         ++sat;
-        if (quantified || anyOf(both, hasNarrowArrayEquality)) {
+        if (anyOf(both, hasNarrowArrayEquality)) {
           ++refused_models;
           continue;
         }
+        // -- with a quantifier, Z3 gets every formula expanded (plan 3.6)
+        ExprVector forZ3;
+        for (Expr e : both) {
+          Expr g = quantified ? quantifierFree(e) : e;
+          if (!g)
+            break;
+          forZ3.push_back(g);
+        }
+        if (forZ3.size() != both.size()) {
+          ++quantified_unexpanded;
+          continue;
+        }
+        if (quantified)
+          ++quantified_models;
         // -- the model's values of the constants satisfy the assertions and
         // -- the assumptions, for Z3
         Solver::model_ref m = s.get_model();
@@ -6165,7 +6567,7 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
         ZParams<EZ3> zparams(z3);
         zparams.set("timeout", solve_ms);
         certify.set(zparams);
-        for (Expr e : both)
+        for (Expr e : forZ3)
           certify.assertExpr(e);
         bool all_values = true;
         for (Expr cst : consts) {
@@ -6270,7 +6672,9 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
           << smaller_cores << " smaller than the assumptions), " << bad_cores
           << " bad, " << cores_undecided << " undecided; models: " << models
           << " checked, " << bad_models << " bad, " << non_values
-          << " without values, " << refused_models << " refused; printed: "
+          << " without values, " << refused_models << " refused, "
+          << quantified_models << " quantified checked on the expansion ("
+          << quantified_unexpanded << " not expanded); printed: "
           << prints << ", " << printed[EncodingVerdict::SAME] << " same and "
           << printed_quantified[EncodingVerdict::SAME]
           << " with a quantifier same ("
@@ -6342,6 +6746,9 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
   CHECK(assertion_cores > 0);
   CHECK(smaller_assertion_cores >= assertion_cores / 10);
   CHECK(prints > 0);
+  // -- plan 3.6, Q3: quantified models checked, and most of them expanded
+  CHECK(quantified_models >= 10);
+  CHECK(10 * quantified_unexpanded <= quantified_models + quantified_unexpanded);
 }
 
 TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {

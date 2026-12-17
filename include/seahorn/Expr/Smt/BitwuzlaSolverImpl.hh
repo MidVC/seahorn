@@ -71,7 +71,8 @@ namespace solver {
 /// check_with_assumptions(), push(), pop() or reset(); to_smt_lib() does
 /// not end it. See BitwuzlaModelImpl.hh. While an assertion, or an
 /// assumption of the last check, has an equality between arrays with
-/// indices narrower than 32 bits, or a quantifier, models have no values.
+/// indices narrower than 32 bits, models have no values. A quantifier in
+/// one leaves values to the terms without one (plan 3.6).
 ///
 /// Bitwuzla reports errors with exceptions. Every method catches them, so
 /// none escapes into SeaHorn, which may be compiled without them.
@@ -277,8 +278,9 @@ private:
   std::unordered_set<bitwuzla::Term> m_no_array_eq;
 
   /// An assertion since the last reset has a forall or an exists (perhaps
-  /// from an equality with a function). Reading a value may then make
-  /// Bitwuzla solve again (see BitwuzlaSolverImpl.cc), so models give none.
+  /// from an equality with a function). With a time limit, such a check runs
+  /// in a child process first (Bitwuzla 0.9.1's quantifier procedure ignores
+  /// the deadline). Models still give values (see BitwuzlaSolverImpl.cc).
   bool m_quantified = false;
   /// terms known to have no quantifier inside
   std::unordered_set<bitwuzla::Term> m_no_quantifier;

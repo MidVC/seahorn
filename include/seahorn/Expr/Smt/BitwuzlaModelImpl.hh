@@ -33,8 +33,10 @@ class bitwuzla_solver_impl;
 /// encoder rejects, one of another sort, and one with an equality or
 /// disequality between arrays inside, whose value Bitwuzla 0.9.1 can get
 /// wrong, or with a quantifier inside. It returns nondet for every term while
-/// an assertion has such an array equality over indices narrower than 32
-/// bits, or a quantifier. A function (a lambda) has no value either. A struct
+/// an assertion or an assumption has such an array equality over indices
+/// narrower than 32 bits. A quantifier elsewhere does not stop values: with
+/// one, Bitwuzla's check_sat makes sure every value comes from its final
+/// model (plan 3.6). A function (a lambda) has no value either. A struct
 /// is evaluated field by field. Bitwuzla always completes its model,
 /// so a constant in no assertion gets a value as well, and the \p complete
 /// flag makes no difference.

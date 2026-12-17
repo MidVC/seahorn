@@ -285,11 +285,20 @@ static bool hasArrayEquality(const bitwuzla::Term &t,
   return false;
 }
 
-// -- Bitwuzla 0.9.1 gives a forall in the assertions the value of its
-// -- abstraction, and for one outside them (one that preprocessing moved
-// -- into a constant's definition, or one in a term asked for) get_value
-// -- registers it and solves again (solver_engine.cpp:236-264, 500-507). So
-// -- values of a formula with quantifiers might come from different models.
+// -- Bitwuzla 0.9.1 and models with quantifiers: with produce-models on,
+// -- check_sat runs ensure_model before it answers sat. That reads the value
+// -- of every constant of the assertions and assumptions, and when one needs
+// -- a quantifier the quantifier procedure never saw (one that preprocessing
+// -- moved into a constant's definition), registers it and solves again
+// -- (solving_context.cpp:77-81, 384-427; solver_engine.cpp:233-265). Each
+// -- round of solve() clears the cache of values (solver_engine.cpp:58-75).
+// -- get_value itself never solves: on a quantifier it has not registered it
+// -- returns the term asked for, which is no value (solving_context.cpp:
+// -- 127-143). So the values of terms without a quantifier all come from the
+// -- final model. Terms with a quantifier inside get none (eval_in_model):
+// -- a quantifier Bitwuzla never registered has no value (get_value returns
+// -- the term), and one it registered would be the only value whose meaning
+// -- depends on its quantifier procedure.
 
 /// \p t has a forall or an exists. \p clean holds terms known to have none.
 static bool hasQuantifier(const bitwuzla::Term &t,
@@ -533,10 +542,11 @@ void bitwuzla_solver_impl::guard(const bitwuzla::Term &t, bool assumed) {
                          << " has an equality between arrays with narrow "
                             "indices, so models have no values";);
   }
+  // -- (the time limit runs a quantified check in a child first, solve())
   if (!quantified && hasQuantifier(t, m_no_quantifier)) {
     quantified = true;
-    LOG("bitwuzla",
-        WARN << what << " has a quantifier, so models have no values";);
+    LOG("bitwuzla", WARN << what << " has a quantifier (under a time limit, "
+                                    "checks run in a child process first)";);
   }
 }
 
@@ -1059,15 +1069,12 @@ Expr bitwuzla_solver_impl::eval_in_model(Expr e, uint64_t generation) {
                             "an equality between arrays with narrow indices";);
     return mk<NONDET>(e->efac());
   }
-  if (m_quantified) {
-    LOG("bitwuzla", WARN << "Bitwuzla model has no values: an assertion has "
-                            "a quantifier";);
-    return mk<NONDET>(e->efac());
-  }
-  if (m_assumed_narrow_array_eq || m_assumed_quantified) {
+  // -- (a quantifier in an assertion or assumption is no reason: values come
+  // -- from the final model, see hasQuantifier)
+  if (m_assumed_narrow_array_eq) {
     LOG("bitwuzla", WARN << "Bitwuzla model has no values: an assumption has "
-                            "a quantifier or an equality between arrays with "
-                            "narrow indices";);
+                            "an equality between arrays with narrow "
+                            "indices";);
     return mk<NONDET>(e->efac());
   }
   try {
