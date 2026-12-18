@@ -36,6 +36,8 @@ static llvm::cl::opt<bool>
 using namespace seahorn;
 namespace seahorn {
 
+bool VCGen::onlyDataflow() { return OnlyDataflow; }
+
 void VCGen::initSmt(std::unique_ptr<EZ3> &zctx,
                     std::unique_ptr<ZSolver<EZ3>> &smt) {
   if (!LargeStepReduce)

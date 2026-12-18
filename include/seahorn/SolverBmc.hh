@@ -4,7 +4,9 @@
 #pragma once
 
 #include "llvm/IR/Function.h"
+
 #include "llvm/Support/raw_ostream.h"
+#include <functional>
 
 #include "seahorn/Bmc.hh"
 #include "seahorn/Expr/Expr.hh"
@@ -290,5 +292,34 @@ public:
 
   /// get symbolic states corresponding to the cutpoint trace
   std::vector<SymStore> &getStates() { return m_states; }
+
+  /// Plan 3.8: what solveIncremental() found
+  struct IncAnswer {
+    /// SAT: a failure at bound; UNKNOWN: the check of bound was unknown;
+    /// UNSAT: no failure up to bound, and with complete, none at any bound
+    /// (the loop head cannot be visited unreachableVisit times).
+    SolverResult answer = SolverResult::UNKNOWN;
+    unsigned bound = 0;
+    uint64_t unreachableVisit = 0;
+    bool complete = false;
+  };
+  /// How solveIncremental() checks the path out of the loop: in a pushed
+  /// scope, or under an assumption literal (with Bitwuzla, assumptions turn
+  /// on unsat cores, and cores turn off variable substitution)
+  enum class IncMode { Push, Assume };
+  /// Plan 3.8, incremental BMC of a loop. The trace given to addCutPoint()
+  /// must be the entry E and a loop head H, and \p exit the exit X; bound i
+  /// means visiting H i times. For i = 1..\p maxBound: adds E->H (i = 1) or
+  /// H->H for good, and stops with a complete UNSAT if H cannot be visited i
+  /// times; then checks H->X from that visit (\p mode) and calls
+  /// \p onBound(i, answer, ms), ms covering both. Stops at the first SAT or
+  /// UNKNOWN. The path E->X (bound 0) is not checked here, so that the
+  /// entry block, where opsem sets up the globals, is encoded once. Call it
+  /// once, on an engine with nothing encoded. Needs E->H and H->H and
+  /// the opsem checks of BmcPass::runIncrementalBmc. After K unsat exits,
+  /// check reachability of visit K+1 without checking another exit.
+  IncAnswer solveIncremental(
+      const CutPoint &exit, unsigned maxBound, IncMode mode,
+      const std::function<void(unsigned, SolverResult, long)> &onBound);
 };
 } // namespace seahorn

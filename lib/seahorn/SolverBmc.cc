@@ -19,11 +19,12 @@
 #include "seahorn/Support/SeaDebug.h"
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -442,6 +443,98 @@ void SolverBmcEngine::encode(bool assert_formula) {
     for (Expr v : m_side)
       m_new_smt_solver->add(v);
   }
+}
+
+// -- plan 3.8: incremental BMC. Both edges out of H are encoded from the
+// -- same store at H: H->X first, after which the store is restored, then
+// -- H->H. Fresh names come from the store's parent (SymStore::havoc), which
+// -- a copy shares, so H->H never reuses a name H->X made; and H->X's
+// -- constraints are popped, or switched off (their literal false), before
+// -- H->H is added. opsem keeps more than the store (the memory manager
+// -- sets up the globals on the entry block, outside it), so no edge out of
+// -- E is encoded twice: E->X is the caller's
+SolverBmcEngine::IncAnswer SolverBmcEngine::solveIncremental(
+    const CutPoint &exit, unsigned maxBound, IncMode mode,
+    const std::function<void(unsigned, SolverResult, long)> &onBound) {
+  IncAnswer res;
+  assert(m_cps.size() == 2 && !m_semCtx);
+  const CutPoint &head = *m_cps[1];
+  const CpEdge *enter = m_cpg->getEdge(*m_cps[0], head);
+  const CpEdge *loop = m_cpg->getEdge(head, head);
+  const CpEdge *leave = m_cpg->getEdge(head, exit);
+  if (!enter || !loop || m_semCtx || !maxBound)
+    return res;
+  m_semCtx = m_sem.mkContext(m_ctxState, m_side);
+  VCGen vcgen(m_sem);
+  // -- m_side[0, added) is in the solver for good
+  size_t added = 0;
+  // The final visit checks completeness only. Widen before adding one.
+  for (uint64_t i = 1; i <= uint64_t(maxBound) + 1; ++i) {
+    auto start = std::chrono::steady_clock::now();
+    auto ms = [&]() {
+      return static_cast<long>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - start)
+              .count());
+    };
+    if (i <= maxBound)
+      res.bound = i;
+    // -- the i-th visit of H
+    vcgen.genVcForCpEdge(*m_semCtx, i == 1 ? *enter : *loop);
+    if (m_side.size() < added) {
+      WARN << "incremental BMC: the visit discarded earlier constraints";
+      return res;
+    }
+    for (; added < m_side.size(); ++added)
+      m_new_smt_solver->add(m_side[added]);
+    if (m_new_smt_solver->check() == SolverResult::UNSAT) {
+      if (i <= maxBound)
+        onBound(i, SolverResult::UNSAT, ms());
+      res.unreachableVisit = i;
+      res.answer = SolverResult::UNSAT;
+      res.complete = true;
+      return res;
+    }
+    if (i > maxBound)
+      break;
+    // -- out of the loop from there (none if the graph has no H->X)
+    SolverResult r = SolverResult::UNSAT;
+    if (leave) {
+      SymStore at(m_ctxState);
+      vcgen.genVcForCpEdge(*m_semCtx, *leave);
+      if (m_side.size() < added) {
+        WARN << "incremental BMC: the exit discarded earlier constraints";
+        return res;
+      }
+      ExprVector out(m_side.begin() + added, m_side.end());
+      m_side.resize(added);
+      m_ctxState = at;
+      if (mode == IncMode::Push) {
+        m_new_smt_solver->push();
+        for (Expr e : out)
+          m_new_smt_solver->add(e);
+        r = m_new_smt_solver->check();
+        m_new_smt_solver->pop();
+      } else {
+        Expr a = bind::boolConst(
+            mkTerm<std::string>("sea.inc.exit." + std::to_string(i), m_efac));
+        for (Expr e : out)
+          m_new_smt_solver->add(boolop::limp(a, e));
+        ExprVector lits{a};
+        r = m_new_smt_solver->check_with_assumptions(
+            llvm::make_range(lits.cbegin(), lits.cend()));
+        if (r == SolverResult::UNSAT)
+          m_new_smt_solver->add(mk<NEG>(a));
+      }
+    }
+    onBound(i, r, ms());
+    if (r != SolverResult::UNSAT) {
+      res.answer = r;
+      return res;
+    }
+  }
+  res.answer = SolverResult::UNSAT;
+  return res;
 }
 
 void SolverBmcEngine::reset() {

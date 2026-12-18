@@ -11,6 +11,7 @@ def main (argv):
     import sea.yama
 
     cmds = [sea.commands.Bpf,
+            sea.commands.BpfInc,
             sea.commands.BndFrontEnd,
             sea.commands.CutLoops(),
             sea.commands.BndSmt,

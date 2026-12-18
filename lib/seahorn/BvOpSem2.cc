@@ -4069,3 +4069,7 @@ const seahorn::details::Bv2OpSemContext &const_ctx(const OpSemContext &_ctx) {
   return static_cast<const seahorn::details::Bv2OpSemContext &>(_ctx);
 }
 } // namespace
+
+bool seahorn::Bv2OpSem::vacuityChecksOn() {
+  return VacuityCheckOpt != seahorn::details::VacCheckOptions::NONE;
+}

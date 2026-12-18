@@ -64,6 +64,8 @@ public:
 
   virtual ~VCGen() = default;
 
+  static bool onlyDataflow();
+
   /// \brief From now on, genVcForCpEdge() appends to \p ends each block it
   /// encodes, in order, with the size of the side condition after it (the
   /// last step, for the Phi nodes of the edge's target, under the target's

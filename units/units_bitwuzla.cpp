@@ -797,6 +797,17 @@ private:
 public:
   RandomFormulas(Env &env, unsigned seed) : m_env(env), m_rng(seed) {}
 
+  /// (plan 3.8) Start the terms of a new system: empty pools, and \p main as
+  /// the favoured width; then call boolean() and bv() for its parts
+  void startTerms(unsigned main) {
+    m_pool.clear();
+    m_arrays.clear();
+    m_funcs.clear();
+    m_main = main;
+  }
+  /// a number below \p n, from this generator's stream
+  unsigned below(unsigned n) { return pick(n); }
+
   /// A conjunction of two to five random atoms; small widths and several
   /// conjuncts make a fair share of them unsat
   Expr formula() {
@@ -1723,6 +1734,259 @@ Expr expandFunctionEqualities(Expr e, ExprMap &cache) {
   return res;
 }
 } // namespace
+
+namespace {
+/// (plan 3.8) \p e has only bit-vectors and Booleans: no array (constant or
+/// operation), function application or binder
+bool plainBv(Expr e) {
+  return !anySubterm(e, [](Expr x) {
+    return isOpX<SELECT>(x) || isOpX<STORE>(x) || isOpX<CONST_ARRAY>(x) ||
+           isOp<BinderOp>(x) || (isOpX<FAPP>(x) && x->arity() > 1) ||
+           (bind::IsConst()(x) &&
+            isOpX<ARRAY_TY>(bind::rangeTy(bind::fname(x))));
+  });
+}
+
+/// (plan 3.8) The copy of constant \p c at step \p k: the same sort, its
+/// name with ".s<k>" appended
+Expr stepCopy(Env &env, Expr c, unsigned k) {
+  std::string name =
+      boost::lexical_cast<std::string>(*bind::fname(bind::fname(c))) + ".s" +
+      std::to_string(k);
+  return bind::mkConst(mkTerm<std::string>(name, env.efac),
+                       bind::rangeTy(bind::fname(c)));
+}
+} // namespace
+
+TEST_CASE("bitwuzla.random incremental unrolling agrees with z3") {
+  // -- plan 3.8 (I2): random transition systems, unrolled through the
+  // -- adapter as incremental BMC does it (SolverBmcEngine::solveIncremental):
+  // -- the steps are kept, and each bound's bad state is checked in a pushed
+  // -- scope (even systems) or under an assumption literal, negated after
+  // -- unsat (odd systems); after each step, a plain check of the prefix
+  // -- (the engine's "can the head be visited again"). Z3 decides each check
+  // -- from scratch; the answers must agree, and Z3 must accept each sat
+  // -- model's values with the from-scratch formula.
+  // -- The state is 1-3 bit-vectors of distinct widths 2-8, named x<w>a so
+  // -- that the generator's terms of width w read them; every other constant
+  // -- is an input, a fresh copy at each step.
+  Env env;
+  EZ3 z3(env.efac);
+  RandomFormulas gen(env, envOr("BITWUZLA_FUZZ_SEED", 1) + 3008);
+  const unsigned n = envOr("BITWUZLA_FUZZ_N", 300) / 2;
+  const unsigned depth = 6;
+  const unsigned solve_ms = envOr("BITWUZLA_FUZZ_SOLVE_MS", 5000);
+  ZParams<EZ3> zparams(z3);
+  zparams.set("timeout", solve_ms);
+  unsigned systems = 0, skipped = 0, sat = 0, unsat = 0, prefix_checks = 0,
+           differ = 0, bw_unknown = 0, z3_unknown = 0, models = 0,
+           bad_models = 0, push_checks = 0, assume_checks = 0,
+           prefix_models = 0, blocked = 0;
+  for (unsigned sys = 0; sys < n; ++sys) {
+    const bool push = sys % 2 == 0;
+    // -- the widths of the state
+    std::vector<unsigned> ws{2, 3, 4, 5, 6, 7, 8};
+    for (unsigned i = ws.size(); i > 1; --i)
+      std::swap(ws[i - 1], ws[gen.below(i)]);
+    ws.resize(1 + gen.below(3));
+    Expr init, bad;
+    ExprVector next;
+    bool plain = false;
+    for (unsigned attempt = 0; attempt < 20 && !plain; ++attempt) {
+      gen.startTerms(ws[0]);
+      init = gen.boolean(2);
+      // -- two conditions, so that a fair share of bad states is unreachable
+      bad = mk<AND>(gen.boolean(2), gen.boolean(2));
+      next.clear();
+      for (unsigned w : ws)
+        next.push_back(gen.bv(w, 2));
+      plain = plainBv(init) && plainBv(bad);
+      for (Expr e : next)
+        plain = plain && plainBv(e);
+    }
+    if (!plain) {
+      ++skipped;
+      continue;
+    }
+    ++systems;
+    ExprVector state;
+    for (unsigned w : ws)
+      state.push_back(env.bvc("x" + std::to_string(w) + "a", w));
+    ExprSet consts(state.begin(), state.end());
+    filter(init, bind::IsConst(), std::inserter(consts, consts.begin()));
+    filter(bad, bind::IsConst(), std::inserter(consts, consts.begin()));
+    for (Expr e : next)
+      filter(e, bind::IsConst(), std::inserter(consts, consts.begin()));
+    auto at = [&](Expr e, unsigned k) {
+      ExprMap m;
+      for (Expr c : consts)
+        m[c] = stepCopy(env, c, k);
+      return replace(e, m);
+    };
+    auto step = [&](unsigned k) { // -- the state at k + 1 from the one at k
+      ExprVector eqs;
+      // Add a guard to some transitions so a reachable prefix can end.
+      if (sys % 4 < 2)
+        eqs.push_back(at(init, k));
+      for (size_t i = 0; i < state.size(); ++i)
+        eqs.push_back(mk<EQ>(at(state[i], k + 1), at(next[i], k)));
+      return eqs.size() == 1 ? eqs[0] : mknary<AND>(eqs);
+    };
+
+    bitwuzla_solver_impl adapter;
+    adapter.set_timeout(solve_ms);
+    Solver &s = adapter;
+    ExprVector prefix{at(init, 0)}; // -- what the solver holds for good
+    REQUIRE(s.add(prefix[0]));
+    // -- Z3 from scratch on prefix (+ extra); the model check if given
+    auto z3Decides = [&](Expr extra,
+                         const std::vector<std::pair<Expr, Expr>> *values)
+        -> boost::tribool {
+      ZSolver<EZ3> zs(z3);
+      zs.set(zparams);
+      for (Expr e : prefix)
+        zs.assertExpr(e);
+      if (extra)
+        zs.assertExpr(extra);
+      if (values)
+        for (auto &cv : *values)
+          zs.assertExpr(mk<EQ>(cv.first, cv.second));
+      return zs.solve();
+    };
+    auto compare = [&](SolverResult r, Expr extra, const char *what,
+                       unsigned k) -> boost::tribool {
+      REQUIRE(r != SolverResult::ERROR);
+      boost::tribool zr = z3Decides(extra, nullptr);
+      if (boost::indeterminate(zr)) {
+        ++z3_unknown;
+        return zr;
+      }
+      if (r != SolverResult::SAT && r != SolverResult::UNSAT) {
+        ++bw_unknown;
+        return boost::indeterminate;
+      }
+      if ((r == SolverResult::SAT) != bool(zr)) {
+        ++differ;
+        MESSAGE("system " << sys << ", " << what << " at " << k
+                          << ": Bitwuzla and Z3 differ; init " << *init
+                          << ", bad " << *bad);
+      }
+      return zr;
+    };
+    for (unsigned k = 0; k <= depth; ++k) {
+      // -- the bad state at k
+      Expr b = at(bad, k);
+      SolverResult r;
+      std::vector<std::pair<Expr, Expr>> values;
+      auto takeModel = [&](Expr extra) {
+        // -- the model's value of every constant of the from-scratch formula
+        ExprSet cs;
+        for (Expr e : prefix)
+          filter(e, bind::IsConst(), std::inserter(cs, cs.begin()));
+        if (extra)
+          filter(extra, bind::IsConst(), std::inserter(cs, cs.begin()));
+        Solver::model_ref model = s.get_model();
+        for (Expr c : cs)
+          values.push_back({c, model->eval(c, true)});
+      };
+      if (push) {
+        ++push_checks;
+        s.push();
+        REQUIRE(s.add(b));
+        r = s.check();
+        if (r == SolverResult::SAT)
+          takeModel(b);
+        s.pop();
+      } else {
+        ++assume_checks;
+        Expr a = env.boolc("inc.a" + std::to_string(k));
+        REQUIRE(s.add(boolop::limp(a, b)));
+        ExprVector as{a};
+        r = s.check_with_assumptions(lits(as));
+        if (r == SolverResult::SAT)
+          takeModel(b);
+        if (r == SolverResult::UNSAT)
+          REQUIRE(s.add(mk<NEG>(a)));
+      }
+      boost::tribool zr = compare(r, b, "bad", k);
+      if (!boost::indeterminate(zr) && r != SolverResult::UNKNOWN)
+        ++(zr ? sat : unsat);
+      if (r == SolverResult::SAT) {
+        ++models;
+        bool all = true;
+        for (auto &cv : values)
+          all = all && (isOpX<TRUE>(cv.second) || isOpX<FALSE>(cv.second) ||
+                        bv::is_bvnum(cv.second));
+        boost::tribool ok = all ? z3Decides(b, &values) : boost::tribool(false);
+        if (!ok || boost::indeterminate(ok)) {
+          ++bad_models;
+          std::string detail;
+          if (std::getenv("BITWUZLA_FUZZ_VERBOSE")) {
+            llvm::raw_string_ostream os(detail);
+            os << "\n  init " << *init << "\n  bad " << *bad;
+            for (size_t i = 0; i < state.size(); ++i)
+              os << "\n  next " << *state[i] << " = " << *next[i];
+            for (auto &cv : values)
+              os << "\n  " << *cv.first << " = " << *cv.second;
+            // -- which part Z3 rejects under the values
+            for (Expr e : prefix) {
+              ZSolver<EZ3> one(z3);
+              for (auto &cv : values)
+                one.assertExpr(mk<EQ>(cv.first, cv.second));
+              one.assertExpr(e);
+              if (!one.solve())
+                os << "\n  false: " << *e;
+            }
+          }
+          MESSAGE("system " << sys << ", bad at " << k
+                            << ": z3 rejects Bitwuzla's values" << detail);
+        }
+      }
+      if (r != SolverResult::SAT && r != SolverResult::UNSAT)
+        break;
+      if (k == depth)
+        break;
+      // -- the step to k + 1, for good, then the prefix alone
+      prefix.push_back(step(k));
+      REQUIRE(s.add(prefix.back()));
+      ++prefix_checks;
+      SolverResult rp = s.check();
+      boost::tribool zp = compare(rp, Expr(), "prefix", k + 1);
+      if (rp == SolverResult::SAT) {
+        values.clear();
+        takeModel(Expr());
+        ++prefix_models;
+        for (auto &cv : values)
+          REQUIRE((isOpX<TRUE>(cv.second) || isOpX<FALSE>(cv.second) ||
+                   bv::is_bvnum(cv.second)));
+        CHECK(bool(z3Decides(Expr(), &values)));
+      } else if (rp == SolverResult::UNSAT) {
+        ++blocked;
+      }
+      if (rp == SolverResult::UNSAT || rp == SolverResult::UNKNOWN ||
+          boost::indeterminate(zp))
+        break;
+    }
+  }
+  MESSAGE(systems << " transition systems (" << skipped
+                  << " skipped: no plain bit-vector terms in 20 tries): " << sat
+                  << " bad states sat, " << unsat << " unsat (" << push_checks
+                  << " checked in a pushed scope, " << assume_checks
+                  << " under an assumption), " << prefix_checks
+                  << " prefix checks; " << differ << " differ from z3, "
+                  << bw_unknown << " unknown to Bitwuzla, " << z3_unknown
+                  << " unknown to z3; " << models << " sat models, "
+                  << bad_models << " rejected by z3, " << prefix_models
+                  << " prefix models checked, " << blocked
+                  << " unsat prefixes");
+  CHECK(differ == 0);
+  CHECK(bad_models == 0);
+  CHECK(bw_unknown == 0);
+  CHECK(z3_unknown == 0);
+  CHECK(models == sat);
+  CHECK(sat >= 100);
+  CHECK(unsat >= 100);
+}
 
 TEST_CASE("bitwuzla.function equalities against an expansion") {
   // -- plan 1.7, after the review: random formulas with an equality between a

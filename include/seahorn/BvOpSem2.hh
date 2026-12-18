@@ -78,6 +78,10 @@ class Bv2OpSem : public OperationalSemantics {
 #endif
 
 public:
+  /// true with --horn-bv2-vacuity-check=ante|all: assertions are checked
+  /// with a solver while encoding (plan 3.8 refuses incremental BMC then)
+  static bool vacuityChecksOn();
+
   Bv2OpSem(ExprFactory &efac, Pass &pass, const DataLayout &dl,
            TrackLevel trackLvl = MEM);
   /// new-PM construction: analyses provided explicitly

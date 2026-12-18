@@ -9,6 +9,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Pass.h"
@@ -169,6 +170,38 @@ static llvm::cl::opt<std::string> BwCheckBitblast(
                    "(read back as clauses)"),
     llvm::cl::value_desc("FILE"), llvm::cl::init(""), llvm::cl::Hidden);
 
+static llvm::cl::opt<unsigned> BmcIncBound(
+    "horn-bmc-inc-bound",
+    llvm::cl::desc("Incremental BMC of a loop, up to K visits of its head (0, "
+                   "the default: off). Use --horn-bmc --horn-bv2 with "
+                   "--horn-bmc-solver=smt-bw or smt-z3, "
+                   "on a function with at most one loop head (sea bpf-inc "
+                   "keeps the loop): one solver, one bound at a time. unsat "
+                   "means no failure within K visits, or none at all when "
+                   "the head cannot be visited again (stderr says which)"),
+    llvm::cl::value_desc("K"), llvm::cl::init(0));
+
+static llvm::cl::opt<seahorn::SolverBmcEngine::IncMode> BmcIncMode(
+    "horn-bmc-inc-mode",
+    llvm::cl::desc("How --horn-bmc-inc-bound checks the path out of the loop"),
+    llvm::cl::values(
+        clEnumValN(seahorn::SolverBmcEngine::IncMode::Push, "push",
+                   "push, add it, check, pop (default)"),
+        clEnumValN(seahorn::SolverBmcEngine::IncMode::Assume, "assume",
+                   "add it under a new literal, check with the literal "
+                   "assumed (with smt-bw, this turns unsat cores on)")),
+    llvm::cl::init(seahorn::SolverBmcEngine::IncMode::Push));
+
+static llvm::cl::opt<std::string> BmcIncCheck(
+    "horn-bmc-inc-check",
+    llvm::cl::desc("Testing: with --horn-bmc-inc-bound, every bound is also "
+                   "checked from scratch in a fresh engine; appends 'INC I "
+                   "INCREMENTAL RESTARTED MS MS' per bound to FILE ('INC-DIFF "
+                   "I' for conflicting sat/unsat answers; bound 0 is one fresh "
+                   "check, so both columns are its answer), then 'INC-END "
+                   "ANSWER BOUND complete|bounded'"),
+    llvm::cl::value_desc("FILE"), llvm::cl::init(""), llvm::cl::Hidden);
+
 namespace {
 using namespace llvm;
 using namespace seahorn;
@@ -312,9 +345,25 @@ public:
       }
 
     if (dst == nullptr) {
+      if (BmcIncBound && m_solve) {
+        WARN << "--horn-bmc-inc-bound: no return block in " << F.getName();
+        outs() << "unknown\n";
+        return false;
+      }
       ERR << "Function " << F.getName()
           << " does not have a unique return block"
              "This is not expected during BMC. Aborting.";
+      return false;
+    }
+
+    // -- plan 3.8: the loop heads are the cut points other than E and X
+    SmallVector<const CutPoint *, 4> heads;
+    for (const CutPoint &cp : cpg)
+      if (&cp != &src && &cp != dst)
+        heads.push_back(&cp);
+
+    if (BmcIncBound > 0) {
+      runIncrementalBmc(F, cpg, src, *dst, heads);
       return false;
     }
 
@@ -325,28 +374,16 @@ public:
       LOG("cpg_bmc", cpg.print(llvm::errs(), F.getParent()));
       return false;
     }
+    if (!heads.empty())
+      WARN << F.getName() << " still has a loop (head "
+           << heads.front()->bb().getName()
+           << "): BMC checks only the paths that never reach it. Unroll and "
+              "cut the loop first (sea bpf does), or use --horn-bmc-inc-bound";
 
     ExprFactory efac;
 
     if (m_engine == BmcEngineKind::mono_bmc) {
-      std::unique_ptr<OperationalSemantics> sem;
-      if (HornBv2) {
-        auto bv2Sem =
-            std::make_unique<Bv2OpSem>(efac, F.getParent()->getDataLayout(),
-                                       m_failure_analysis, m_lviGetter, MEM);
-#ifdef HAVE_CLAM
-        // -- no pass object on this route, so hand the instrumentation over
-        // -- explicitly; required by the --horn-bv2-crab-* options
-        bv2Sem->setShadowMem(m_shadowMem);
-#endif
-        sem = std::move(bv2Sem);
-      } else
-        sem = std::make_unique<BvOpSem>(efac, F.getParent()->getDataLayout(),
-                                        m_failure_analysis, MEM);
-
-      if (ComputeCoi) {
-        computeCoi(F, *sem);
-      }
+      std::unique_ptr<OperationalSemantics> sem = mkMonoSem(efac, F);
       if (BmcSolver == BmcSolverKind::Z3) {
         if (BmcSolverTimeout > 0)
           WARN << "--horn-bmc-solver-timeout is ignored by the direct z3 "
@@ -367,30 +404,14 @@ public:
         // XXX: uses OperationalSemantics but trace generation still depends on
         // LegacyOperationalSemantics
         SolverKind solver_kind;
-        switch (BmcSolver) {
-        case BmcSolverKind::SMT_Z3:
-          solver_kind = SolverKind::Z3;
-          break;
-        case BmcSolverKind::SMT_YICES2:
-          solver_kind = SolverKind::YICES2;
-          break;
-        case BmcSolverKind::SMT_BITWUZLA:
-          solver_kind = SolverKind::BITWUZLA;
-          break;
-        default:
+        if (!genericSolverKind(solver_kind)) {
           LOG("bmc", errs()
                          << "Unkown solver kind; use either Z3 or Yices2 \n";);
           Stats::stop("BMC");
           return false;
         }
         SolverBmcEngine bmc(*sem, solver_kind);
-        if (BmcSolverTimeout > 0) {
-          uint64_t ms = static_cast<uint64_t>(BmcSolverTimeout) * 1000;
-          if (!bmc.setTimeout(static_cast<unsigned>(std::min<uint64_t>(
-                  ms, std::numeric_limits<unsigned>::max()))))
-            WARN << "this solver cannot limit its checks, so "
-                    "--horn-bmc-solver-timeout is ignored";
-        }
+        applyTimeout(bmc);
 
         bmc.addCutPoint(src);
         bmc.addCutPoint(*dst);
@@ -425,6 +446,371 @@ public:
   }
 
   StringRef getPassName() const override { return "BmcPass"; }
+
+  /// The opsem mono BMC uses (--horn-bv2 or not), with its cone of influence
+  std::unique_ptr<OperationalSemantics> mkMonoSem(ExprFactory &efac,
+                                                  Function &F) {
+    std::unique_ptr<OperationalSemantics> sem;
+    if (HornBv2) {
+      auto bv2Sem =
+          std::make_unique<Bv2OpSem>(efac, F.getParent()->getDataLayout(),
+                                     m_failure_analysis, m_lviGetter, MEM);
+#ifdef HAVE_CLAM
+      // -- no pass object on this route, so hand the instrumentation over
+      // -- explicitly; required by the --horn-bv2-crab-* options
+      bv2Sem->setShadowMem(m_shadowMem);
+#endif
+      sem = std::move(bv2Sem);
+    } else
+      sem = std::make_unique<BvOpSem>(efac, F.getParent()->getDataLayout(),
+                                      m_failure_analysis, MEM);
+
+    if (ComputeCoi) {
+      computeCoi(F, *sem);
+    }
+    return sem;
+  }
+
+  /// The generic engine's solver for --horn-bmc-solver=smt-*; false for the
+  /// direct z3 engine
+  static bool genericSolverKind(SolverKind &kind) {
+    switch (BmcSolver) {
+    case BmcSolverKind::SMT_Z3:
+      kind = SolverKind::Z3;
+      return true;
+    case BmcSolverKind::SMT_YICES2:
+      kind = SolverKind::YICES2;
+      return true;
+    case BmcSolverKind::SMT_BITWUZLA:
+      kind = SolverKind::BITWUZLA;
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  /// --horn-bmc-solver-timeout, per check
+  static void applyTimeout(SolverBmcEngine &bmc, bool warn = true) {
+    if (BmcSolverTimeout == 0)
+      return;
+    uint64_t ms = static_cast<uint64_t>(BmcSolverTimeout) * 1000;
+    if (!bmc.setTimeout(static_cast<unsigned>(
+            std::min<uint64_t>(ms, std::numeric_limits<unsigned>::max()))) &&
+        warn)
+      WARN << "this solver cannot limit its checks, so "
+              "--horn-bmc-solver-timeout is ignored";
+  }
+
+  /// An opsem with an engine on it (the engine keeps a reference to it)
+  struct IncEngine {
+    std::unique_ptr<OperationalSemantics> sem;
+    std::unique_ptr<SolverBmcEngine> bmc;
+  };
+
+  // VCGen executes the source of H->X, all its interior blocks and, for an
+  // unreachable terminator, the target. Popping SMT assertions and restoring
+  // the store cannot undo stack allocations or changes to tracking flags.
+  // Only allow calls with known local effects on this speculative edge.
+  static std::string unsafeExitBlock(const BasicBlock &bb) {
+    for (const Instruction &inst : bb) {
+      if (isa<AllocaInst>(inst))
+        return "alloca on the loop exit can change the stack layout";
+      const auto *call = dyn_cast<CallBase>(&inst);
+      if (!call || isa<DbgInfoIntrinsic>(inst))
+        continue;
+      const Function *fn = getCalledFunction(*call);
+      if (!fn || !fn->isDeclaration())
+        return "indirect or non-inlined call on the loop exit";
+      StringRef name = fn->getName();
+      // Bv2OpSem's integer min/max handler only builds a comparison and ite.
+      if (HornBv2 && isa<IntrinsicInst>(inst)) {
+        auto id = fn->getIntrinsicID();
+        if (id == Intrinsic::smin || id == Intrinsic::smax ||
+            id == Intrinsic::umin || id == Intrinsic::umax)
+          continue;
+      }
+      if (name.starts_with("verifier.assume") || name == "verifier.error" ||
+          name == "seahorn.fail" || name.starts_with("shadow.mem."))
+        continue;
+      if (fn->arg_empty() &&
+          (name.starts_with("nd") || name.starts_with("nondet.") ||
+           name.ends_with("nondet") || name.starts_with("verifier.nondet") ||
+           name.starts_with("__VERIFIER_nondet")))
+        continue;
+      return "unsupported call on the loop exit: " + name.str();
+    }
+    return {};
+  }
+
+  static void logNoIncrementalOutput(StringRef file, StringRef kind) {
+    if (file.empty())
+      return;
+    std::error_code ec;
+    raw_fd_ostream log(file, ec, sys::fs::OF_Append | sys::fs::OF_Text);
+    if (ec) {
+      ERR << "cannot open " << file << ": " << ec.message();
+      return;
+    }
+    log << "NO-" << kind << " 0 ms incremental BMC has no single formula\n";
+  }
+
+  /// --horn-bmc-inc-bound=K (plan 3.8). Bound 0 (the edge E->X) is checked
+  /// in a fresh engine, then bounds 1..K in one engine (solveIncremental).
+  /// A sat is answered only if a fresh engine on E, H x i, X agrees; it
+  /// prints the trace and harness. Prints the answer.
+  void runIncrementalBmc(Function &F, const CutPointGraph &cpg,
+                         const CutPoint &src, const CutPoint &dst,
+                         const SmallVectorImpl<const CutPoint *> &heads) {
+    using clock = std::chrono::steady_clock;
+    auto since = [](clock::time_point t) {
+      return static_cast<long>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() -
+                                                                t)
+              .count());
+    };
+    if (!m_solve) {
+      WARN << "--horn-bmc-inc-bound: SeaHorn stops before solving, so "
+              "nothing is checked";
+      return;
+    }
+    // Never let a counterexample overwrite a validation log or vice versa.
+    const std::string *files[] = {
+        &BmcIncCheck.getValue(), &BmcCheckCore.getValue(),
+        &BmcCheckItp.getValue(), &BwCheckBitblast.getValue(), &HornCexFile};
+    for (unsigned i = 0; i < std::size(files); ++i)
+      for (unsigned j = 0; j < i; ++j)
+        if (sameFile(*files[i], *files[j])) {
+          WARN << "incremental BMC needs distinct output paths";
+          outs() << "unknown\n";
+          return;
+        }
+    logNoIncrementalOutput(BmcCheckCore, "CORE");
+    logNoIncrementalOutput(BmcCheckItp, "ITP");
+    logNoBitblast("incremental BMC has no single formula");
+    std::unique_ptr<llvm::raw_fd_ostream> check;
+    if (!BmcIncCheck.empty()) {
+      std::error_code ec;
+      check = std::make_unique<llvm::raw_fd_ostream>(
+          BmcIncCheck, ec, llvm::sys::fs::OF_Append | llvm::sys::fs::OF_Text);
+      if (ec) {
+        ERR << "cannot open " << BmcIncCheck << ": " << ec.message();
+        check.reset();
+      }
+    }
+    auto finish = [&](SolverResult r, unsigned bound, bool complete) {
+      outs() << answerText(r) << "\n";
+      outs().flush();
+      if (r == SolverResult::SAT)
+        Stats::sset("Result", "FALSE");
+      else if (r == SolverResult::UNSAT)
+        Stats::sset("Result", "TRUE");
+      if (check) {
+        *check << "INC-END " << answerText(r) << " " << bound << " "
+               << (complete ? "complete" : "bounded") << "\n";
+        check->flush();
+      }
+    };
+    auto refuse = [&](const std::string &why) {
+      WARN << "--horn-bmc-inc-bound: " << why << ", so the answer is unknown";
+      finish(SolverResult::UNKNOWN, 0, false);
+    };
+
+    if (m_engine != BmcEngineKind::mono_bmc)
+      return refuse("path BMC is not supported");
+    if (&src == &dst)
+      return refuse("entry and return need distinct cut points");
+    if (BmcSolver == BmcSolverKind::SMT_YICES2)
+      return refuse("smt-y2 is not supported (use smt-z3 or smt-bw)");
+    if (VCGen::onlyDataflow() || ComputeCoi)
+      return refuse(
+          "dataflow-only or COI filtering can omit branch conditions");
+    SolverKind kind;
+    if (!genericSolverKind(kind))
+      return refuse("the direct z3 engine is not supported (use "
+                    "--horn-bmc-solver=smt-z3 or smt-bw)");
+    if (HornBv2 && Bv2OpSem::vacuityChecksOn())
+      return refuse("opsem's vacuity checks (--horn-bv2-vacuity-check) keep "
+                    "their own solver, which would see every bound's exit");
+    if (heads.size() > 1)
+      return refuse(std::to_string(heads.size()) +
+                    " loop heads; only one loop is supported");
+    bool extras = !BwWriteCnf.empty() || !BwWriteAiger.empty() ||
+                  !BwCheckBitblast.empty();
+    LOG("bmc_core", extras = true);
+    LOG("bmc_itp", extras = true);
+    if (extras)
+      WARN << "--horn-bmc-inc-bound: no unsat core, interpolants or "
+              "bit-blasted files (they need one formula)";
+
+    const CutPoint *head = heads.empty() ? nullptr : heads.front();
+    // A constant branch can reset the entire side condition, even if later
+    // instructions grow it back to its previous length (Bv2OpSem::intraBr).
+    for (const BasicBlock &bb : F) {
+      const auto *br = dyn_cast<BranchInst>(bb.getTerminator());
+      if (br && br->isConditional() && isa<Constant>(br->getCondition()))
+        return refuse("constant branch can discard earlier constraints");
+      for (const Instruction &inst : bb)
+        if (const auto *cb = dyn_cast<CallBase>(&inst)) {
+          const Function *fn = getCalledFunction(*cb);
+          if (!isa<CallInst>(inst) || !fn || !fn->isDeclaration())
+            return refuse("indirect or non-inlined call");
+          if (isa<IntrinsicInst>(inst) &&
+              (inst.getType()->isVectorTy() || inst.getType()->isIntegerTy(1)))
+            return refuse("vector or i1 intrinsic");
+        }
+    }
+    if (head) {
+      // The legacy context's fork aliases the original store, so PHIs
+      // from different latches can affect one another in VCGen.
+      if (!HornBv2)
+        return refuse("legacy opsem cannot isolate loop PHIs (use --horn-bv2)");
+      if (const CpEdge *leave = cpg.getEdge(*head, dst)) {
+        for (const BasicBlock &bb : *leave) {
+          auto why = unsafeExitBlock(bb);
+          if (!why.empty())
+            return refuse(why);
+        }
+        if (isa<UnreachableInst>(dst.bb().getTerminator())) {
+          auto why = unsafeExitBlock(dst.bb());
+          if (!why.empty())
+            return refuse(why);
+        }
+      }
+    }
+    ExprFactory efac;
+    // -- the first engine warns if the solver cannot limit its checks
+    bool warned = false;
+    auto limit = [&](SolverBmcEngine &bmc) {
+      applyTimeout(bmc, !warned);
+      warned = true;
+    };
+    // -- a fresh engine on E, H x i, X, encoded; null if an edge is missing
+    auto fresh = [&](unsigned i) {
+      IncEngine e;
+      SmallVector<const CutPoint *, 8> trace{&src};
+      for (unsigned k = 0; k < i; ++k)
+        trace.push_back(head);
+      trace.push_back(&dst);
+      for (size_t k = 0; k + 1 < trace.size(); ++k)
+        if (!cpg.getEdge(*trace[k], *trace[k + 1]))
+          return e;
+      e.sem = mkMonoSem(efac, F);
+      e.bmc = std::make_unique<SolverBmcEngine>(*e.sem, kind);
+      limit(*e.bmc);
+      for (const CutPoint *cp : trace)
+        e.bmc->addCutPoint(*cp);
+      e.bmc->encode();
+      return e;
+    };
+    // -- prints the answer sat with the trace and harness of \p e
+    auto answerSat = [&](IncEngine &e, unsigned bound) {
+      errs() << "incremental BMC: sat at bound " << bound;
+      if (head)
+        errs() << " (the loop head visited " << bound << " times)";
+      else
+        errs() << " (no loop)";
+      errs() << "\n";
+      finish(SolverResult::SAT, bound, false);
+      bool trace = false;
+      LOG("cex", trace = true);
+      if (trace || !HornCexFile.empty())
+        printCex(*e.bmc, F, trace);
+    };
+
+    // -- bound 0
+    auto t0 = clock::now();
+    IncEngine zero = fresh(0);
+    SolverResult r0 = zero.bmc ? zero.bmc->solve() : SolverResult::UNSAT;
+    long ms0 = since(t0);
+    if (check) {
+      *check << "INC 0 " << answerText(r0) << " " << answerText(r0) << " "
+             << ms0 << " " << ms0 << "\n";
+      check->flush();
+    }
+    if (r0 == SolverResult::SAT)
+      return answerSat(zero, 0);
+    if (r0 != SolverResult::UNSAT) {
+      errs() << "incremental BMC: unknown at bound 0\n";
+      return finish(r0, 0, false);
+    }
+    if (!head || !cpg.getEdge(src, *head)) {
+      errs() << "incremental BMC: unsat for every bound ("
+             << (head ? "the loop head is never reached" : "no loop") << ")\n";
+      return finish(SolverResult::UNSAT, 0, true);
+    }
+    if (!cpg.getEdge(*head, *head))
+      return refuse("the loop has no path from its head back to it");
+    // -- the engine before its opsem, which it refers to
+    zero.bmc.reset();
+    zero.sem.reset();
+
+    // -- bounds 1..K in one engine
+    IncEngine chain{mkMonoSem(efac, F), nullptr};
+    chain.bmc = std::make_unique<SolverBmcEngine>(*chain.sem, kind);
+    limit(*chain.bmc);
+    chain.bmc->addCutPoint(src);
+    chain.bmc->addCutPoint(*head);
+    bool disagreed = false;
+    auto onBound = [&](unsigned i, SolverResult r, long ms) {
+      LOG("bmc", errs() << "bound " << i << ": " << answerText(r) << ", " << ms
+                        << " ms\n");
+      if (!check)
+        return;
+      auto t = clock::now();
+      SolverResult again = SolverResult::UNSAT;
+      {
+        IncEngine e = fresh(i);
+        if (e.bmc)
+          again = e.bmc->solve();
+      }
+      long msAgain = since(t);
+      *check << "INC " << i << " " << answerText(r) << " " << answerText(again)
+             << " " << ms << " " << msAgain << "\n";
+      if ((r == SolverResult::SAT && again == SolverResult::UNSAT) ||
+          (r == SolverResult::UNSAT && again == SolverResult::SAT)) {
+        *check << "INC-DIFF " << i << "\n";
+        disagreed = true;
+      }
+      check->flush();
+    };
+    SolverBmcEngine::IncAnswer res =
+        chain.bmc->solveIncremental(dst, BmcIncBound, BmcIncMode, onBound);
+    chain.bmc.reset();
+    chain.sem.reset();
+    if (disagreed) {
+      ERR << "incremental BMC disagreed with validation: a fresh check of "
+             "that bound answered differently";
+      return finish(SolverResult::UNKNOWN, res.bound, false);
+    }
+
+    if (res.answer == SolverResult::SAT) {
+      // -- a fresh engine must agree before sat is answered
+      IncEngine e = fresh(res.bound);
+      SolverResult again = e.bmc ? e.bmc->solve() : SolverResult::UNSAT;
+      if (again == SolverResult::SAT)
+        return answerSat(e, res.bound);
+      if (again == SolverResult::UNSAT) {
+        ERR << "incremental BMC answered sat at bound " << res.bound
+            << ", but a fresh check of that bound answered unsat";
+      } else {
+        WARN << "a fresh check of that bound answered unknown";
+      }
+      return finish(SolverResult::UNKNOWN, res.bound, false);
+    }
+    if (res.answer != SolverResult::UNSAT) {
+      errs() << "incremental BMC: unknown at bound " << res.bound << "\n";
+      return finish(SolverResult::UNKNOWN, res.bound, false);
+    }
+    if (res.complete) {
+      errs() << "incremental BMC: unsat for every bound (the loop head "
+                "cannot be visited "
+             << res.unreachableVisit << " times)\n";
+      return finish(SolverResult::UNSAT, res.bound, true);
+    }
+    errs() << "incremental BMC: unsat within " << res.bound
+           << " visits of the loop head\n";
+    finish(SolverResult::UNSAT, res.bound, false);
+  }
 
   void computeCoi(Function &F, OperationalSemantics &sem) {
     DfCoiAnalysis dfCoi;
@@ -895,6 +1281,34 @@ public:
     errs().flush();
   }
 
+  /// --log=cex after sat: the function, the trace, and the --cex harness
+  void printCex(SolverBmcEngine &bmc, Function &F, bool printTrace = true) {
+    SolverBmcTraceTy trace(bmc.getTrace());
+    if (printTrace) {
+      errs() << "Analyzed Function:\n" << F << "\n";
+      errs() << "Trace \n";
+      trace.print(errs());
+    }
+    StringRef CexFileRef(HornCexFile);
+    if (CexFileRef != "") {
+      if (CexFileRef.ends_with(".ll") || CexFileRef.ends_with(".bc")) {
+        auto const &tli = m_tliGetter(F);
+        auto const &dl = F.getParent()->getDataLayout();
+        if (BmcCexGen) {
+          cexGen::CexExeGenerator<SolverBmcTraceTy> cex(trace, dl, tli,
+                                                        F.getContext());
+          cex.saveCexModuleToFile(CexFileRef);
+        } else {
+          BmcTraceWrapper<SolverBmcTraceTy> trace_wrapper(trace);
+          dumpLLVMCex(trace_wrapper, CexFileRef, dl, tli, F.getContext());
+        }
+      } else {
+        WARN << "The Bmc engine only generates harnesses in bitcode "
+                "format";
+      }
+    }
+  }
+
   void runSolverBmcEngine(SolverBmcEngine &bmc, Function &F) {
 
     Stats::resume("BMC");
@@ -936,32 +1350,7 @@ public:
     LOG("bmc_core", if (res == SolverResult::UNSAT) printSolverCore(bmc));
     // -- and one with interpolants on (plan 3.4)
     LOG("bmc_itp", if (res == SolverResult::UNSAT) printInterpolants(bmc));
-    LOG("cex", {
-      if (res == SolverResult::SAT) {
-        errs() << "Analyzed Function:\n" << F << "\n";
-        errs() << "Trace \n";
-        SolverBmcTraceTy trace(bmc.getTrace());
-        trace.print(errs());
-        StringRef CexFileRef(HornCexFile);
-        if (CexFileRef != "") {
-          if (CexFileRef.ends_with(".ll") || CexFileRef.ends_with(".bc")) {
-            auto const &tli = m_tliGetter(F);
-            auto const &dl = F.getParent()->getDataLayout();
-            if (BmcCexGen) {
-              cexGen::CexExeGenerator<SolverBmcTraceTy> cex(trace, dl, tli,
-                                                            F.getContext());
-              cex.saveCexModuleToFile(CexFileRef);
-            } else {
-              BmcTraceWrapper<SolverBmcTraceTy> trace_wrapper(trace);
-              dumpLLVMCex(trace_wrapper, CexFileRef, dl, tli, F.getContext());
-            }
-          } else {
-            WARN << "The Bmc engine only generates harnesses in bitcode "
-                    "format";
-          }
-        }
-      }
-    });
+    LOG("cex", if (res == SolverResult::SAT) printCex(bmc, F));
 
     // -- and one that writes the bit-blasted formula (plan 3.5), after the
     // -- counterexample: it can take longer than the main check (it rewrites
@@ -1016,6 +1405,8 @@ public:
 char BmcPass::ID = 0;
 } // namespace
 namespace seahorn {
+bool incrementalBmcEnabled() { return BmcIncBound > 0; }
+
 llvm::PreservedAnalyses BmcPassNew::run(llvm::Module &M,
                                         llvm::ModuleAnalysisManager &MAM) {
   auto &FAM =

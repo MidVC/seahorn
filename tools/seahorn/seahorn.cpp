@@ -244,6 +244,21 @@ int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(
       argc, argv, "SeaHorn -- LLVM bitcode to Horn/SMT2 transformation\n");
 
+  if (seahorn::incrementalBmcEnabled()) {
+    if (!Bmc || BmcEngine == BmcEngineKind::sea_mlir || BoogieOutput) {
+      llvm::errs() << "Warning: --horn-bmc-inc-bound requires mono BMC\n";
+      if (Solve)
+        llvm::outs() << "unknown\n";
+      return 0;
+    }
+    // Opening the output would truncate it even if the pass wrote nothing.
+    if (!OutputFilename.empty()) {
+      llvm::errs() << "Warning: incremental BMC has no single SMT-LIB "
+                      "formula for -o\n";
+      OutputFilename = "";
+    }
+  }
+
   // -- the sea-mlir engine turns on the pre-processing its export relies on
   // -- (off by default, so SeaHorn's own engines are unchanged), unless the
   // -- option is given explicitly

@@ -905,12 +905,14 @@ class CutLoops(sea.LimitedCmd):
 
 
 class Seaopt(sea.LimitedCmd):
-    def __init__(self, quiet=False, enable_indvar=False, avoid_bv=True):
+    def __init__(self, quiet=False, enable_indvar=False, avoid_bv=True,
+                 preserve_loop=False):
         super(Seaopt, self).__init__('opt', 'Compiler optimizations', allow_extra=True)
         # set by the bounded (BMC) aliases, whose pipelines want IndVarSimplify
         # and allow the bit-vector-introducing InstCombine folds (avoid_bv=False)
         self.enable_indvar = enable_indvar
         self.avoid_bv = avoid_bv
+        self.preserve_loop = preserve_loop
 
     @property
     def stdout (self):
@@ -992,6 +994,10 @@ class Seaopt(sea.LimitedCmd):
         # do not allow partial unrolling that introduces complex runtime code
         argv.extend(['--unroll-allow-partial=false',
                      '--unroll-partial-threshold=0'])
+        # Nontrivial unswitching can clone a single loop into two loops,
+        # which the incremental BMC engine cannot encode.
+        if self.preserve_loop:
+            argv.append('--unswitch-threshold=0')
 
         # new option to disable vectorization more globally
         if args.enable_vectorize:
@@ -1791,9 +1797,44 @@ BndSmt = sea.SeqCmd ('bnd-smt', 'alias for fe|unroll|cut-loops|ms|opt|horn',
                                   Seaopt(enable_indvar=True, avoid_bv=False), Seahorn()])
 BndFrontEnd = sea.SeqCmd('bnd-fe', 'Bounded front-end: alias for fe|unroll|cut-loops|opt',
                          BndFeCmds + [Unroll(), CutLoops(), Seaopt(enable_indvar=True, avoid_bv=False)])
-Bpf = sea.SeqCmd ('bpf', 'alias for fe|unroll|cut-loops|opt|horn --solve',
+class BpfCmd(sea.SeqCmd):
+    """Keep the bound paired with the pipeline that preserves the loop."""
+    def mk_arg_parser(self, ap):
+        ap = super().mk_arg_parser(ap)
+        ap.add_argument('--horn-bmc-inc-bound', '-horn-bmc-inc-bound',
+                        dest='inc_bounds', type=int, action='append', metavar='K')
+        if self.name == 'bpf-inc':
+            ap.add_argument('--bmc', choices=['opsem', 'mono', 'path'],
+                            default='opsem')
+        return ap
+
+    def run(self, args, extra):
+        bounds = args.inc_bounds or []
+        if self.name == 'bpf-inc':
+            if len(bounds) != 1 or not 1 <= bounds[0] <= 0xffffffff:
+                print('sea bpf-inc requires one --horn-bmc-inc-bound=K '
+                      'with 1 <= K <= 4294967295', file=sys.stderr)
+                return 2
+            extra = extra + ['--bmc=' + args.bmc,
+                             '--horn-bmc-inc-bound=' + str(bounds[0])]
+        elif bounds:
+            print('sea bpf cuts loops. Use sea bpf-inc with '
+                  '--horn-bmc-inc-bound=K', file=sys.stderr)
+            return 2
+        return super().run(args, extra)
+
+
+Bpf = BpfCmd ('bpf', 'alias for fe|unroll|cut-loops|opt|horn --solve',
                   BndFeCmds + [Unroll(), CutLoops(), Seaopt(enable_indvar=True, avoid_bv=False),
                                Seahorn(solve=True)])
+# Incremental BMC (plan 3.8): bpf without unroll and cut-loops, so the loop
+# reaches BMC; give the bound with --horn-bmc-inc-bound=K
+IncFeCmds = [Clang(), Seapp(), MixedSem(),
+             Seaopt(enable_indvar=True, avoid_bv=False, preserve_loop=True)]
+BpfInc = BpfCmd ('bpf-inc', 'alias for fe|horn --solve, keeping the loop '
+                 'for --bmc=opsem --horn-bmc-inc-bound=K '
+                 '--horn-bmc-solver=smt-bw (or smt-z3)',
+                 IncFeCmds + [Seahorn(solve=True)])
 Crab = sea.SeqCmd ('crab', 'alias for fe|crab-inst', FrontEnd.cmds + [CrabInst()])
 seaTerm = sea.SeqCmd ('term', 'SeaHorn Termination analysis', Smt.cmds + [SeaTerm()])
 ClangPP = sea.SeqCmd ('clang-pp', 'alias for clang|pp', [Clang(), Seapp()])

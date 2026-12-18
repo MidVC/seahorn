@@ -66,6 +66,7 @@ llvm::Pass *createEnumVerifierCallsPass();
 llvm::Pass *createCanReadUndefPass();
 
 llvm::Pass *createBmcPass(llvm::raw_ostream *out, bool solve);
+bool incrementalBmcEnabled();
 llvm::Pass *createPathBmcPass(llvm::raw_ostream *out, bool solve);
 
 llvm::Pass *createProfilerPass();
