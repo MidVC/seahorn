@@ -5,6 +5,7 @@
 /* Unit tests for the Bitwuzla encoder (marshal_bitwuzla) and solver */
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include "seahorn/BitblastFiles.hh"
 #include "seahorn/Expr/Expr.hh"
 #include "seahorn/Expr/ExprLlvm.hh"
 #include "seahorn/Expr/ExprOpBinder.hh"
@@ -15,7 +16,6 @@
 #include "seahorn/Expr/Smt/EZ3.hh"
 #include "seahorn/Expr/Smt/MarshalBitwuzla.hh"
 #include "seahorn/Expr/Smt/Z3SolverImpl.hh"
-#include "seahorn/BitblastFiles.hh"
 #include "seahorn/PathBmcMuc.hh"
 #include "seahorn/SolverBmc.hh"
 #include "seahorn/Support/SeaDebug.h"
@@ -306,8 +306,8 @@ Expr expandQuantifiers(Expr e, ExprMap &cache, unsigned &budget) {
         return Expr();
       --budget;
       std::map<std::pair<Expr, unsigned>, Expr> sub;
-      Expr x =
-          expandQuantifiers(instantiate(bind::body(e), 0, v, sub), cache, budget);
+      Expr x = expandQuantifiers(instantiate(bind::body(e), 0, v, sub), cache,
+                                 budget);
       if (!x)
         return Expr();
       inst.push_back(x);
@@ -1427,8 +1427,8 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
           ++expansion_differs;
           MESSAGE("formula " << i << ": z3 on the expansion: "
                              << (boost::indeterminate(zg) ? "unknown"
-                                 : zg                      ? "sat"
-                                                           : "unsat"));
+                                 : zg                     ? "sat"
+                                                          : "unsat"));
         }
       }
     }
@@ -1615,9 +1615,8 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
           << "expansion (" << quantified_unexpanded << " not expanded), "
           << quantifiers_refused << " terms with a quantifier without value, "
           << expansion_agrees << " expansions answered as the formula ("
-          << expansion_differs << " not); "
-          << with_lambdas << " with lambdas, " << with_quantifiers
-          << " with quantifiers, " << functions_refused
+          << expansion_differs << " not); " << with_lambdas << " with lambdas, "
+          << with_quantifiers << " with quantifiers, " << functions_refused
           << " functions without value; " << bw_timeouts
           << " quantified checks killed after " << wall_ms << " ms; "
           << bw_errors << " checks failed (" << unexplained_errors
@@ -1662,7 +1661,8 @@ static void randomFormulasAgreeWithZ3(const std::vector<std::string> &settings,
   CHECK(with_quantifiers >= 2 * n / 10);
   // -- plan 3.6, Q3: quantified models checked, and most of them expanded
   CHECK(quantified_models >= 10);
-  CHECK(10 * quantified_unexpanded <= quantified_models + quantified_unexpanded);
+  CHECK(10 * quantified_unexpanded <=
+        quantified_models + quantified_unexpanded);
   CHECK(expansion_agrees >= with_quantifiers / 2);
 }
 
@@ -3523,10 +3523,10 @@ TEST_CASE("bitwuzla.model with lambdas and quantifiers") {
   REQUIRE(bothZ3);
   CHECK_FALSE(needsQuantifier(bothZ3));
   CHECK(z3Valid(z3, mk<IMPL>(fixed, bothZ3)));
-  CHECK(z3Valid(z3, mk<IMPL>(fixed, mk<AND>(mk<EQ>(select(A, p), env.num(7, 8)),
-                                            mk<NEQ>(x, p),
-                                            mk<EQ>(select(A, x),
-                                                   env.num(3, 8))))));
+  CHECK(z3Valid(z3,
+                mk<IMPL>(fixed, mk<AND>(mk<EQ>(select(A, p), env.num(7, 8)),
+                                        mk<NEQ>(x, p),
+                                        mk<EQ>(select(A, x), env.num(3, 8))))));
   // -- terms with a quantifier inside still have none; a struct's fields do
   CHECK(isOpX<NONDET>(mq->eval(memEq, true)));
   CHECK(isOpX<NONDET>(mq->eval(all, true)));
@@ -3556,9 +3556,8 @@ TEST_CASE("bitwuzla.model with lambdas and quantifiers") {
   s.reset();
   Expr m4 = env.bvc("m4", 4), k4 = env.bvc("k4", 4);
   CHECK(s.add(mk<BULT>(k4, env.num(3, 4))));
-  Expr allZ = mk<FORALL>(
-      env.bdecl("z", 4),
-      mk<EQ>(mk<BAND>(env.bvar(0, 4), m4), env.num(0, 4)));
+  Expr allZ = mk<FORALL>(env.bdecl("z", 4),
+                         mk<EQ>(mk<BAND>(env.bvar(0, 4), m4), env.num(0, 4)));
   ExprVector as{allZ, mk<EQ>(mk<BADD>(k4, m4), env.num(2, 4))};
   REQUIRE(s.check_with_assumptions(lits(as)) == SolverResult::SAT);
   Solver::model_ref ma = s.get_model();
@@ -3600,7 +3599,8 @@ TEST_CASE("bitwuzla.quantifier expansion") {
   Expr nested1 = mk<FORALL>(env.bdecl("u", 2), inner1);
   Expr inner2 = mk<EXISTS>(env.bdecl("v", 2), mk<BULT>(x1, x0));
   Expr nested2 = mk<FORALL>(env.bdecl("u", 2), inner2);
-  for (auto [f, holds] : {std::pair{nested1, true}, std::pair{nested2, false}}) {
+  for (auto [f, holds] :
+       {std::pair{nested1, true}, std::pair{nested2, false}}) {
     Expr g = quantifierFree(f);
     REQUIRE(g);
     CHECK_FALSE(anySubterm(g, isQuantifier));
@@ -4886,7 +4886,8 @@ TEST_CASE("bitwuzla.cores of assertions") {
   CHECK(s.enable_assertion_cores());
   Expr z = env.bvc("z", 64);
   CHECK(s.add(factors(
-      env, z, bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac))));
+      env, z,
+      bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac))));
   s.set_timeout(1);
   REQUIRE(s.check() == SolverResult::UNKNOWN);
   noCore("after a time limit");
@@ -4970,8 +4971,7 @@ std::string z3OnInterpolants(EZ3 &z3, const ExprVector &all,
       if (r == SolverResult::SAT)
         return "bad: interpolant " + std::to_string(i) + ": " + what;
       if (r != SolverResult::UNSAT && undecided.empty())
-        undecided =
-            "undecided: interpolant " + std::to_string(i) + ": " + what;
+        undecided = "undecided: interpolant " + std::to_string(i) + ": " + what;
     }
   }
   return undecided;
@@ -4986,8 +4986,8 @@ TEST_CASE("bitwuzla.interpolants") {
   // -- the probe's formula: y = x + 1, 16 < x < 240 | z = y, z < 5
   Expr x = env.bvc("x", 8), y = env.bvc("y", 8), z = env.bvc("z", 8);
   Expr a1 = mk<EQ>(y, mk<BADD>(x, env.num(1, 8)));
-  Expr a2 = mk<AND>(mk<BUGT>(x, env.num(0x10, 8)),
-                    mk<BULT>(x, env.num(0xf0, 8)));
+  Expr a2 =
+      mk<AND>(mk<BUGT>(x, env.num(0x10, 8)), mk<BULT>(x, env.num(0xf0, 8)));
   Expr b1 = mk<EQ>(z, y), b2 = mk<BULT>(z, env.num(5, 8));
   ExprVector all{a1, a2, b1, b2};
   ExprVector out;
@@ -5114,7 +5114,8 @@ TEST_CASE("bitwuzla.interpolants") {
   CHECK(s.enable_interpolants());
   Expr w = env.bvc("w", 64);
   CHECK(s.add(factors(
-      env, w, bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac))));
+      env, w,
+      bv::bvnum(expr::mpz_class("10234188857423643887"), 64, env.efac))));
   s.set_timeout(1);
   REQUIRE(s.check() == SolverResult::UNKNOWN);
   CHECK(s.interpolants({{}}, out) == notUnsat);
@@ -5200,11 +5201,10 @@ TEST_CASE("bitwuzla.decoded terms agree with z3") {
     } else
       ++undecided;
   }
-  MESSAGE(n << " formulas: " << same << " read back identical, "
-            << equivalent << " equivalent, " << different << " different, "
-            << undecided << " undecided; " << refused << " refused ("
-            << refused_plain << " without a binder), " << not_encoded
-            << " not encoded");
+  MESSAGE(n << " formulas: " << same << " read back identical, " << equivalent
+            << " equivalent, " << different << " different, " << undecided
+            << " undecided; " << refused << " refused (" << refused_plain
+            << " without a binder), " << not_encoded << " not encoded");
   CHECK(different == 0);
   CHECK(refused_plain == 0);
   // -- not vacuous: the generator puts a lambda or quantifier in about 60%
@@ -5234,8 +5234,7 @@ TEST_CASE("bitwuzla.decoder on Bitwuzla's own kinds") {
                   t.str() << " read back as " << *d);
     Expr same = bind::isBoolConst(ref) || isOpX<TRUE>(ref) ||
                         isOpX<FALSE>(ref) || isOpX<NEG>(ref) ||
-                        isOpX<EQ>(ref) || isOpX<AND>(ref) ||
-                        isOpX<IMPL>(ref)
+                        isOpX<EQ>(ref) || isOpX<AND>(ref) || isOpX<IMPL>(ref)
                     ? mk<IFF>(d, ref)
                     : mk<EQ>(d, ref);
     CHECK_MESSAGE(z3Check(z3, {mk<NEG>(same)}) == SolverResult::UNSAT,
@@ -5298,8 +5297,8 @@ TEST_CASE("bitwuzla.decoder on Bitwuzla's own kinds") {
     std::string why;
     Expr d = env.m.decode_term(t, env.efac, why);
     CHECK_MESSAGE(!d, t.str() << " read back as " << *d);
-    CHECK_MESSAGE(why.find(reason) != std::string::npos,
-                  t.str() << ": " << why);
+    CHECK_MESSAGE(why.find(reason) != std::string::npos, t.str()
+                                                             << ": " << why);
   };
   bz::Sort bv8 = env.tm.mk_bv_sort(8);
   refused(env.tm.mk_const(bv8, "foreign"), "did not make");
@@ -5308,9 +5307,9 @@ TEST_CASE("bitwuzla.decoder on Bitwuzla's own kinds") {
   // -- (mutation testing: each binder refused for itself, not when its
   // -- bound variable is reached)
   refused(env.tm.mk_term(Kind::LAMBDA, {v, v}), "a term of kind LAMBDA");
-  refused(env.tm.mk_term(Kind::APPLY,
-                         {env.tm.mk_term(Kind::LAMBDA, {v, v}), tx}),
-          "a term of kind APPLY");
+  refused(
+      env.tm.mk_term(Kind::APPLY, {env.tm.mk_term(Kind::LAMBDA, {v, v}), tx}),
+      "a term of kind APPLY");
   bz::Term vEq = env.tm.mk_term(Kind::EQUAL, {v, tx});
   refused(env.tm.mk_term(Kind::FORALL, {v, vEq}), "a term of kind FORALL");
   refused(env.tm.mk_term(Kind::EXISTS, {v, vEq}), "a term of kind EXISTS");
@@ -5340,8 +5339,8 @@ TEST_CASE("bitwuzla.engine's checks of interpolants") {
     CHECK(SolverBmcEngine::blockIncrements({1, 2}, side, incs) == "");
     CHECK(incs == Incs{{f0}, {f1, f2, f3}});
     // -- an Expr in two blocks counts in its first; a block may add nothing
-    CHECK(SolverBmcEngine::blockIncrements({2, 2, 4}, {f0, f1, f0, f2},
-                                           incs) == "");
+    CHECK(SolverBmcEngine::blockIncrements({2, 2, 4}, {f0, f1, f0, f2}, incs) ==
+          "");
     CHECK(incs == Incs{{f0, f1}, {}, {f2}});
     // -- the side shrank (a branch on a constant clears it): refused, and
     // -- incs unchanged
@@ -5424,7 +5423,8 @@ TEST_CASE("bitwuzla.engine's checks of interpolants") {
     CHECK(z3check({i0}) == "BAD 0 1 interpolants for 3 increments");
     // -- each property: not implied by A, consistent with B, over a constant
     // -- of A alone, of B alone, and of neither
-    CHECK(z3check({mk<EQ>(x, env.num(2, 8)), i1}) == "BAD 0 A does not imply it");
+    CHECK(z3check({mk<EQ>(x, env.num(2, 8)), i1}) ==
+          "BAD 0 A does not imply it");
     CHECK(z3check({mk<OR>(i0, mk<EQ>(x, env.num(3, 8))), i1}) ==
           "BAD 0 it is consistent with B");
     CHECK(z3check({i0, mk<AND>(i1, mk<EQ>(x, one))}) ==
@@ -5573,12 +5573,11 @@ TEST_CASE("bitwuzla.random interpolants agree with z3") {
   std::string reasons;
   for (auto &[r, c] : refusals)
     reasons += "\n  " + std::to_string(c) + " x " + r;
-  MESSAGE(n << " sets: " << unsat << " unsat; " << given
-            << " sequences given (" << bv_only_given << " of " << bv_only
-            << " bit-vector-only sets), " << bad << " bad, " << undecided
-            << " undecided by z3; " << with_empty
-            << " empty increments, " << with_false << " sets all in A; "
-            << unreadable_bv_only
+  MESSAGE(n << " sets: " << unsat << " unsat; " << given << " sequences given ("
+            << bv_only_given << " of " << bv_only << " bit-vector-only sets), "
+            << bad << " bad, " << undecided << " undecided by z3; "
+            << with_empty << " empty increments, " << with_false
+            << " sets all in A; " << unreadable_bv_only
             << " unreadable in bit-vector-only sets; refusals:" << reasons);
   CHECK(bad == 0);
   CHECK(unreadable_bv_only == 0);
@@ -6447,8 +6446,7 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
   std::mt19937 crng(seed + 11);
   unsigned cores_enabled = 0, cores_on_checks = 0, assertion_cores = 0,
            bad_assertion_cores = 0, smaller_assertion_cores = 0,
-           assertion_cores_undecided = 0, fallback_cores = 0,
-           unasked_cores = 0;
+           assertion_cores_undecided = 0, fallback_cores = 0, unasked_cores = 0;
   auto anyOf = [](const ExprVector &es, bool (*pred)(Expr)) {
     return std::any_of(es.begin(), es.end(), pred);
   };
@@ -6945,8 +6943,8 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
           << " checked, " << bad_models << " bad, " << non_values
           << " without values, " << refused_models << " refused, "
           << quantified_models << " quantified checked on the expansion ("
-          << quantified_unexpanded << " not expanded); printed: "
-          << prints << ", " << printed[EncodingVerdict::SAME] << " same and "
+          << quantified_unexpanded << " not expanded); printed: " << prints
+          << ", " << printed[EncodingVerdict::SAME] << " same and "
           << printed_quantified[EncodingVerdict::SAME]
           << " with a quantifier same ("
           << printed_quantified[EncodingVerdict::UNDECIDED] << " undecided), "
@@ -7019,7 +7017,8 @@ static void randomScriptsAgreeWithZ3(const std::vector<std::string> &settings,
   CHECK(prints > 0);
   // -- plan 3.6, Q3: quantified models checked, and most of them expanded
   CHECK(quantified_models >= 10);
-  CHECK(10 * quantified_unexpanded <= quantified_models + quantified_unexpanded);
+  CHECK(10 * quantified_unexpanded <=
+        quantified_models + quantified_unexpanded);
 }
 
 TEST_CASE("bitwuzla.random scopes, assumptions and cores agree with z3") {
@@ -7091,40 +7090,20 @@ TEST_CASE("bitwuzla.engine option settings are checked") {
     CHECK_MESSAGE(why.empty(), setting << ": " << why);
     return o;
   };
-  for (const char *good : {"rewrite-level=0",
-                           "rewrite-level=2",
-                           "rewrite-level=00",
-                           "nthreads=1",
-                           "abstraction-bv-size=3",
-                           "seed=0",
-                           "seed=4294967295",
-                           "verbosity=4",
-                           "memory-limit=17592186044415",
-                           "preprocess=0",
-                           "preprocess=1",
-                           "preprocess=true",
-                           "preprocess=false",
-                           "preprocess=TRUE",
-                           "preprocess=False",
-                           "bv-solver=prop",
-                           "bv-solver=preprop",
-                           "bv-solver=bitblast",
-                           "sat-solver=cadical",
-                           "prop-path-sel=random",
-                           "check-model=1",
-                           "check-unsat-core=1",
-                           "pp-elim-bvudiv=1",
-                           "abstraction-bvmul=0",
-                           "log-level=0",
-                           "dbg-rw-node-thresh=10",
-                           "interpolants-algo=pudlak",
-                           "interpolants-lift=0",
-                           "interpolants-subst=1",
-                           "interpolants-simp=1",
-                           "check-interpolant=1",
-                           // -- (it only computes statistics; printing them
-                           // -- is interpolants-print-stats)
-                           "interpolants-stats=1"})
+  for (const char *good :
+       {"rewrite-level=0", "rewrite-level=2", "rewrite-level=00", "nthreads=1",
+        "abstraction-bv-size=3", "seed=0", "seed=4294967295", "verbosity=4",
+        "memory-limit=17592186044415", "preprocess=0", "preprocess=1",
+        "preprocess=true", "preprocess=false", "preprocess=TRUE",
+        "preprocess=False", "bv-solver=prop", "bv-solver=preprop",
+        "bv-solver=bitblast", "sat-solver=cadical", "prop-path-sel=random",
+        "check-model=1", "check-unsat-core=1", "pp-elim-bvudiv=1",
+        "abstraction-bvmul=0", "log-level=0", "dbg-rw-node-thresh=10",
+        "interpolants-algo=pudlak", "interpolants-lift=0",
+        "interpolants-subst=1", "interpolants-simp=1", "check-interpolant=1",
+        // -- (it only computes statistics; printing them
+        // -- is interpolants-print-stats)
+        "interpolants-stats=1"})
     accepted(good);
 
   // -- the values set are the values asked for
@@ -7632,7 +7611,6 @@ TEST_CASE("bitwuzla.to_smt_lib size") {
   }
 }
 
-
 // -- plan 3.5: Bitwuzla's bit-blasted formula in files
 
 /// A path in $TMPDIR for a test file named \p name (not created)
@@ -7686,8 +7664,7 @@ TEST_CASE("bitwuzla.AIGER read back as clauses") {
            // -- binary: gate 6 = 4 & 2 (deltas 2 and 2)
            {"and.aig", "aig 3 2 0 1 1\n6\n\x02\x02", SolverResult::SAT},
            // -- binary: the gate and its negation
-           {"contra.aig", "aig 3 2 0 2 1\n6\n7\n\x02\x02",
-            SolverResult::UNSAT},
+           {"contra.aig", "aig 3 2 0 2 1\n6\n7\n\x02\x02", SolverResult::UNSAT},
            // -- AIGER 1.9 header, with zero properties
            {"v19.aag", "aag 3 2 0 1 1 0 0 0 0\n2\n4\n6\n6 2 4\n",
             SolverResult::SAT}}) {
@@ -7710,8 +7687,7 @@ TEST_CASE("bitwuzla.AIGER read back as clauses") {
            {"junk.aag", "hello\n", "not an AIGER header"},
            {"nogates.aag", "aag 3 2 0 1 1\n2\n4\n6\n", "missing AND"}}) {
     std::string cnf = aig(b.name, b.text, why);
-    CHECK_MESSAGE(why.find(b.why) != std::string::npos,
-                  b.name << ": " << why);
+    CHECK_MESSAGE(why.find(b.why) != std::string::npos, b.name << ": " << why);
     CHECK_FALSE(llvm::sys::fs::exists(cnf));
   }
 }
@@ -7753,9 +7729,8 @@ TEST_CASE("bitwuzla.bit-blasted files") {
 
   SUBCASE("decided while preprocessing: no file") {
     BB bb;
-    SolverBmcEngine::writeBitblasted(
-        {mk<EQ>(x, mk<BADD>(x, env.num(1, 8)))}, bw, UNSAT, AF::Binary, 0,
-        bb);
+    SolverBmcEngine::writeBitblasted({mk<EQ>(x, mk<BADD>(x, env.num(1, 8)))},
+                                     bw, UNSAT, AF::Binary, 0, bb);
     CHECK(bb.cnf_why ==
           "Bitwuzla decided the formula without bit-blasting it (while "
           "preprocessing, or by local search)");
@@ -7777,8 +7752,8 @@ TEST_CASE("bitwuzla.bit-blasted files") {
 
   SUBCASE("main answer unknown: the writing check decides") {
     BB bb;
-    SolverBmcEngine::writeBitblasted(unsat, bw, SolverResult::UNKNOWN,
-                                     AF::None, 0, bb);
+    SolverBmcEngine::writeBitblasted(unsat, bw, SolverResult::UNKNOWN, AF::None,
+                                     0, bb);
     CHECK(bb.cnf_why == "");
     CHECK(bb.answer == UNSAT);
     CHECK(dimacsAnswer(bb.cnf_file) == UNSAT);
@@ -7807,12 +7782,12 @@ TEST_CASE("bitwuzla.bit-blasted files") {
     // -- the same through an array: a (store m i a)[i]
     Expr m = env.arrc("bbm", 64, 64), i = env.bvc("bbi", 64);
     ExprVector arr = hard;
-    arr[0] = mk<EQ>(
-        mk<BMUL>(op::array::select(op::array::store(m, i, a), i), b), N);
+    arr[0] =
+        mk<EQ>(mk<BMUL>(op::array::select(op::array::store(m, i, a), i), b), N);
     {
       BB bb;
-      SolverBmcEngine::writeBitblasted(arr, bw, SolverResult::UNKNOWN,
-                                       AF::None, 300, bb);
+      SolverBmcEngine::writeBitblasted(arr, bw, SolverResult::UNKNOWN, AF::None,
+                                       300, bb);
       CHECK(bb.answer == SolverResult::UNKNOWN);
       CHECK_FALSE(bb.exact);
       CHECK_FALSE(bb.cnf_why.empty());
@@ -7824,9 +7799,9 @@ TEST_CASE("bitwuzla.bit-blasted files") {
     Expr m = env.arrc("bbm8", 8, 8), m2 = env.arrc("bbm8b", 8, 8);
     Expr i = env.bvc("bbi8", 8), j = env.bvc("bbj8", 8);
     // -- m2 = m[i := x]; m2[j] = x + 1 with i = j: unsat; without i = j: sat
-    ExprVector base{mk<EQ>(m2, op::array::store(m, i, x)),
-                    mk<EQ>(op::array::select(m2, j),
-                           mk<BADD>(x, env.num(1, 8)))};
+    ExprVector base{
+        mk<EQ>(m2, op::array::store(m, i, x)),
+        mk<EQ>(op::array::select(m2, j), mk<BADD>(x, env.num(1, 8)))};
     ExprVector withEq = base;
     withEq.push_back(mk<EQ>(i, j));
     for (auto [side, want] :
@@ -7965,8 +7940,8 @@ TEST_CASE("bitwuzla.bit-blasted files") {
   SUBCASE("a file cut short is refused (plan 3.5 review)") {
     // -- dimacsComplete on files made by hand
     using bitblast::dimacsComplete;
-    CHECK(dimacsComplete(tmpFile("ok.cnf", "c x\np cnf 3 2\n1 -2 0\n3 0\n"),
-                         3, 2) == "");
+    CHECK(dimacsComplete(tmpFile("ok.cnf", "c x\np cnf 3 2\n1 -2 0\n3 0\n"), 3,
+                         2) == "");
     CHECK(dimacsComplete(tmpFile("empty.cnf", "p cnf 0 0\n"), 0, 0) == "");
     CHECK(dimacsComplete(tmpFile("few.cnf", "p cnf 3 2\n1 -2 0\n"), 3, 2) ==
           "1 clauses, the header says 2");
@@ -7976,7 +7951,8 @@ TEST_CASE("bitwuzla.bit-blasted files") {
           "variable 4 above the header's 3");
     CHECK(dimacsComplete(tmpFile("junk.cnf", "p cnf 3 1\n1 x 0\n"), 3, 1) ==
           "not a literal: x");
-    CHECK(dimacsComplete(tmpFile("nohead.cnf", "1 2 0\n"), 2, 1) == "no header");
+    CHECK(dimacsComplete(tmpFile("nohead.cnf", "1 2 0\n"), 2, 1) ==
+          "no header");
     // -- (survivors of the 3.5 bug run) the other readers on files made by
     // -- hand: dimacsHeader skips comment lines; z3CheckDimacs reports a
     // -- file it cannot read; aigerToDimacs wants "aag" or "aig" first

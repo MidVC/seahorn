@@ -15,8 +15,7 @@
 namespace seahorn {
 namespace bitblast {
 
-bool dimacsHeader(const std::string &path, uint64_t &vars,
-                  uint64_t &clauses) {
+bool dimacsHeader(const std::string &path, uint64_t &vars, uint64_t &clauses) {
   std::ifstream in(path);
   std::string line;
   while (std::getline(in, line)) {
@@ -82,8 +81,8 @@ std::string dimacsComplete(const std::string &path, uint64_t vars,
   return "";
 }
 
-solver::SolverResult z3CheckDimacs(const std::string &path,
-                                   unsigned timeout_ms, std::string &err) {
+solver::SolverResult z3CheckDimacs(const std::string &path, unsigned timeout_ms,
+                                   std::string &err) {
   Z3_config cfg = Z3_mk_config();
   Z3_context ctx = Z3_mk_context(cfg);
   Z3_del_config(cfg);
@@ -94,8 +93,7 @@ solver::SolverResult z3CheckDimacs(const std::string &path,
   if (timeout_ms > 0) {
     Z3_params p = Z3_mk_params(ctx);
     Z3_params_inc_ref(ctx, p);
-    Z3_params_set_uint(ctx, p, Z3_mk_string_symbol(ctx, "timeout"),
-                       timeout_ms);
+    Z3_params_set_uint(ctx, p, Z3_mk_string_symbol(ctx, "timeout"), timeout_ms);
     Z3_solver_set_params(ctx, s, p);
     Z3_params_dec_ref(ctx, p);
   }

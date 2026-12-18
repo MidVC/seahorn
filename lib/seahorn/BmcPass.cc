@@ -919,11 +919,12 @@ public:
         });
 
     // -- plan 3.4: Z3 has no interpolants, so this engine gives none
-    LOG("bmc_itp", if (!res) {
-      outs().flush();
-      WARN << "no interpolants: the z3 engine gives none (use "
-              "--horn-bmc-solver=smt-bw)";
-    });
+    LOG(
+        "bmc_itp", if (!res) {
+          outs().flush();
+          WARN << "no interpolants: the z3 engine gives none (use "
+                  "--horn-bmc-solver=smt-bw)";
+        });
     // -- plan 3.5: nor a bit-blasted formula
     if (!BwWriteCnf.empty() || !BwWriteAiger.empty() ||
         !BwCheckBitblast.empty()) {
@@ -994,9 +995,9 @@ public:
     ExprVector core;
     auto started = std::chrono::steady_clock::now();
     uint64_t limit = static_cast<uint64_t>(BmcCoreTimeout) * 1000;
-    std::string why = bmc.unsatCore(
-        core, static_cast<unsigned>(std::min<uint64_t>(
-                  limit, std::numeric_limits<unsigned>::max())));
+    std::string why =
+        bmc.unsatCore(core, static_cast<unsigned>(std::min<uint64_t>(
+                                limit, std::numeric_limits<unsigned>::max())));
     long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::steady_clock::now() - started)
                   .count();
@@ -1198,9 +1199,9 @@ public:
       wantAig = false;
     }
     using AF = SolverBmcEngine::AigerFile;
-    AF format = !wantAig                                  ? AF::None
+    AF format = !wantAig                               ? AF::None
                 : StringRef(aigName).ends_with(".aag") ? AF::Ascii
-                                                          : AF::Binary;
+                                                       : AF::Binary;
     auto started = std::chrono::steady_clock::now();
     SolverBmcEngine::Bitblasted bb;
     bmc.writeBitblasted(format, bb);

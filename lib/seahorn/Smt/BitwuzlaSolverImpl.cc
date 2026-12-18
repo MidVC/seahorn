@@ -545,8 +545,9 @@ void bitwuzla_solver_impl::guard(const bitwuzla::Term &t, bool assumed) {
   // -- (the time limit runs a quantified check in a child first, solve())
   if (!quantified && hasQuantifier(t, m_no_quantifier)) {
     quantified = true;
-    LOG("bitwuzla", WARN << what << " has a quantifier (under a time limit, "
-                                    "checks run in a child process first)";);
+    LOG("bitwuzla", WARN << what
+                         << " has a quantifier (under a time limit, "
+                            "checks run in a child process first)";);
   }
 }
 
@@ -785,13 +786,11 @@ void bitwuzla_solver_impl::assertionCore(ExprVector &out) {
   try {
     std::vector<bitwuzla::Term> core = m_bzla->get_unsat_core();
     std::unordered_set<bitwuzla::Term> in(core.begin(), core.end());
-    std::unordered_set<bitwuzla::Term> asserted(m_terms.begin(),
-                                                m_terms.end());
-    bool known =
-        !in.empty() &&
-        std::all_of(in.begin(), in.end(), [&](const bitwuzla::Term &t) {
-          return asserted.count(t) != 0;
-        });
+    std::unordered_set<bitwuzla::Term> asserted(m_terms.begin(), m_terms.end());
+    bool known = !in.empty() && std::all_of(in.begin(), in.end(),
+                                            [&](const bitwuzla::Term &t) {
+                                              return asserted.count(t) != 0;
+                                            });
     if (known) {
       // -- each term once: erase() finds it only the first time
       for (size_t i = 0, n = m_terms.size(); i < n; ++i)
@@ -911,7 +910,8 @@ bitwuzla_solver_impl::interpolants(const std::vector<ExprVector> &parts,
     for (Expr e : parts[i]) {
       auto it = termOf.find(e);
       if (it == termOf.end())
-        return "part " + std::to_string(i) + " has an Expr that is not an "
+        return "part " + std::to_string(i) +
+               " has an Expr that is not an "
                "open assertion";
       if (inA.insert(it->second).second)
         inc.push_back(it->second);

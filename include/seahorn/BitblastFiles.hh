@@ -27,8 +27,8 @@ std::string dimacsComplete(const std::string &path, uint64_t vars,
 /// Z3's answer on the DIMACS file \p path, whose name must end in .cnf (Z3
 /// picks its reader by the extension), under \p timeout_ms (0: none).
 /// UNKNOWN, with \p err set, if Z3 cannot read it.
-solver::SolverResult z3CheckDimacs(const std::string &path,
-                                   unsigned timeout_ms, std::string &err);
+solver::SolverResult z3CheckDimacs(const std::string &path, unsigned timeout_ms,
+                                   std::string &err);
 
 /// Writes to \p cnf_path a DIMACS CNF that is satisfiable exactly when some
 /// input makes every output of the AIGER file \p aig_path true. The file is

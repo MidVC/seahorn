@@ -163,10 +163,10 @@ public:
   /// I_{j-1} & F_j & !I_j each unsat in a fresh Z3 limited to \p limit_ms.
   /// "OK", or "BAD J what" / "UNKNOWN J what" for the first problem (a BAD
   /// before any UNKNOWN)
-  static std::string checkInterpolantsWithZ3(const std::vector<ExprVector> &incs,
-                                             const ExprVector &itps,
-                                             unsigned limit_ms,
-                                             ExprFactory &efac);
+  static std::string
+  checkInterpolantsWithZ3(const std::vector<ExprVector> &incs,
+                          const ExprVector &itps, unsigned limit_ms,
+                          ExprFactory &efac);
   /// Whether \p e has at most \p cap nodes as a tree (Expr's printer writes
   /// shared subterms out each time). Counts each DAG node once, in \p size
   /// (sizes saturate at cap + 1, so keep one map per cap), without
@@ -229,8 +229,7 @@ public:
   /// The same for this engine's side condition, after solve(), under
   /// setTimeout()'s limit
   void writeBitblasted(AigerFile aiger, Bitblasted &out) {
-    writeBitblasted(m_side, m_solver_kind, m_result, aiger, m_timeout_ms,
-                    out);
+    writeBitblasted(m_side, m_solver_kind, m_result, aiger, m_timeout_ms, out);
   }
   /// limits each check of the solver to \p ms milliseconds (0: none);
   /// false if the solver cannot (see Solver::set_timeout)

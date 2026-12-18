@@ -187,10 +187,9 @@ static void constantsOf(Expr e, ExprSet &out) {
   }
 }
 
-std::string
-SolverBmcEngine::blockIncrements(const std::vector<size_t> &ends,
-                                 const ExprVector &side,
-                                 std::vector<ExprVector> &incs) {
+std::string SolverBmcEngine::blockIncrements(const std::vector<size_t> &ends,
+                                             const ExprVector &side,
+                                             std::vector<ExprVector> &incs) {
   for (size_t b = 0, n = ends.size(); b < n; ++b)
     if (ends[b] > side.size() || (b > 0 && ends[b] < ends[b - 1]))
       return "the side condition shrank while it was encoded (a branch on a "
@@ -239,8 +238,7 @@ SolverBmcEngine::confirmInterpolants(const std::vector<ExprVector> &incs,
     constantsOf(itps[j], cs);
     for (Expr c : cs) {
       auto it = uses.find(c);
-      if (it == uses.end() || it->second.first > j ||
-          it->second.second <= j) {
+      if (it == uses.end() || it->second.first > j || it->second.second <= j) {
         ERR << "the solver's interpolant " << j << " uses " << *c
             << ", which is not in both sides: no interpolants are given";
         return "interpolant " + std::to_string(j) +
@@ -262,8 +260,9 @@ SolverBmcEngine::confirmInterpolants(const std::vector<ExprVector> &incs,
     solver::SolverResult r = fresh->check();
     if (r == solver::SolverResult::SAT) {
       ERR << "the solver's interpolants are wrong: the one before increment "
-          << j << " with it does not imply the one after: no interpolants "
-                  "are given";
+          << j
+          << " with it does not imply the one after: no interpolants "
+             "are given";
       return "confirming increment " + std::to_string(j) + " answered sat";
     }
     if (r != solver::SolverResult::UNSAT)
@@ -646,7 +645,7 @@ void SolverBmcEngine::writeBitblasted(const ExprVector &side, SolverKind kind,
   // -- Z3 reads DIMACS by the extension .cnf; the aiger library writes
   // -- ASCII for .aag and binary otherwise
   std::string cnf = out.tmp("bitblast.cnf");
-  std::string aig = aiger == AigerFile::None  ? ""
+  std::string aig = aiger == AigerFile::None    ? ""
                     : aiger == AigerFile::Ascii ? out.tmp("bitblast.aag")
                                                 : out.tmp("bitblast.aig");
   solver::bitwuzla_solver_impl w;
@@ -711,8 +710,8 @@ void SolverBmcEngine::writeBitblasted(const ExprVector &side, SolverKind kind,
     } else {
       // -- read back for the same reason
       uint64_t ands = 0, outputs = 0;
-      std::string why = bitblast::aigerToDimacs(aig, out.tmp("readback.cnf"),
-                                                ands, outputs);
+      std::string why =
+          bitblast::aigerToDimacs(aig, out.tmp("readback.cnf"), ands, outputs);
       if (why.empty())
         out.aig_file = aig;
       else
